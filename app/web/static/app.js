@@ -1242,6 +1242,9 @@
     setStatus('正在搜索 "' + kw + '" …');
 
     let final = null;
+    /* 边收边渲染：慢源（网易云 40s+、酷狗 60s+）不必等所有人到齐才见结果。
+       partialResults 按来源累积，done_source 带 results 时立刻刷新列表。 */
+    const partialResults = [];
     const onEvent = (e) => {
       switch (e.type) {
         case 'phase':        logLine(e.text, 'head'); break;
@@ -1253,6 +1256,11 @@
         case 'done_source':
           logLine(`✓ ${zh(e.source)} 完成：${e.count} 条 (${e.elapsed}s)`, 'ok');
           setProgress(progDone + 1, progTotal);
+          if (Array.isArray(e.results) && e.results.length) {
+            partialResults.push(...e.results);
+            renderResults(partialResults, kw);        // 增量上屏，边搜边看
+            setStatus(`已收到 ${partialResults.length} 条，仍在搜索…`);
+          }
           break;
         case 'error_source':
           logLine(`✗ ${zh(e.source)} 失败：${e.error} (${e.elapsed}s)`, 'err');

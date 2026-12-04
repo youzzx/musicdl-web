@@ -48,7 +48,9 @@ HOST = os.environ.get("MUSICDL_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MUSICDL_PORT", "8000"))
 # 搜索总时限（秒）：个别来源会卡住不返回，没有上限的话整个搜索永远结束不了。
 # 到点后把还没回来的来源标记为超时，照样把已拿到的结果返回。
-SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "40"))
+# 默认 120s：实测 QQ 对 "wasted" 74.8s、网易云 82.1s、酷狗 65~86s，
+# 原来的 40s 会把它们的真实结果整片丢掉（用户在平台上明明搜得到）。
+SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "120"))
 
 # ---------------------------------------------------------------------------
 # 重定向 musicdl 的日志目录（必须在导入 musicdl 之前）
@@ -1361,7 +1363,14 @@ class Handler(BaseHTTPRequestHandler):
                         dur = round(dur, 2)
                         if err is None:
                             gathered[src] = songs
-                            emit({"type": "done_source", "source": src, "count": len(songs), "elapsed": dur})
+                            # 每源出结果就立刻下发，前端可以边收边渲染：
+                            # 慢源（网易云 40s+、酷狗 60s+）不必等所有人到齐才见结果
+                            partial = []
+                            with SEARCH_CACHE_LOCK:
+                                for song in songs:
+                                    partial.append(serialize_song(song, _cache_song(src, song)))
+                            emit({"type": "done_source", "source": src, "count": len(songs),
+                                  "elapsed": dur, "results": partial})
                         else:
                             failed[src] = err
                             emit({"type": "error_source", "source": src, "error": err, "elapsed": dur})
