@@ -23,12 +23,12 @@
 **Docker：**
 
 ```bash
-docker build -t musicdl-web:1.9 .
+docker build -t musicdl-web:2.0 .
 
 docker run -d --name musicdl-web -p 8000:8000 \
   -v "$PWD/downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:1.9
+  musicdl-web:2.0
 ```
 
 国内构建慢，加两个参数换源：
@@ -36,7 +36,7 @@ docker run -d --name musicdl-web -p 8000:8000 \
 ```bash
 docker build --build-arg DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
              --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
-             -t musicdl-web:1.9 .
+             -t musicdl-web:2.0 .
 ```
 
 **不想用 Docker：** 装好 Python 3.12 和 ffmpeg，然后
@@ -62,6 +62,34 @@ Windows 直接双击不了，用 `powershell -ExecutionPolicy Bypass -File scrip
 
 都存 `/app/.cache`，挂卷就不会丢。
 
+## 真无损校验 · ISRC 去重 · Soulseek 源
+
+借鉴 [FLACidal](https://github.com/kushiemoon-dev/FLACidal) 的三项能力，已内置：
+
+- **真无损校验**（`quality.py`）：下载完成后自动跑。`ffprobe` 读编码参数，
+  再把音频解码成 PCM 做 FFT 频带分析；有损转无损会在截止频率处出现能量断崖
+  （相邻 500Hz 频带能量落差 200 倍以上），真无损则是自然滚降。
+  判定结果 `true_lossless` / `lossy_transcoded`（疑似转码）/ `lossy` / `unknown`，
+  写入 `/app/.cache/quality-index.json`，下载日志会打印一行「真伪检测：…」。
+  批量扫描：`POST /api/quality/scan`，汇总：`GET /api/quality/status`。
+- **ISRC 去重**（`server.py` / `tagger.py`）：标签写入支持 ISRC
+  （ID3 `TSRC` / Vorbis `ISRC` / MP4 freeform），曲库索引也会读出来。
+  重复检测时两边 ISRC 一致即判重复（优先级最高），冲突点里显示 `ISRC`。
+- **Soulseek P2P 源**（`soulseek_source.py`，依赖 `aioslsk`）：默认关闭。
+  设 `SOULSEEK_ENABLED=1` + `SLSK_USER` / `SLSK_PASS` 后，`/api/sources`
+  会多出 `Soulseek`。只收录无损容器（flac/wav/ape/aiff/alac/dsf），按
+  有无空闲槽位、传输速度排序。**注意**：Soulseek 传输由对端回连你的
+  `SLSK_LISTEN_PORT`（默认 60000/60001），Docker 跑需要把这两个端口映射
+  出去并在路由器开端口转发或 `SLSK_UPNP=1`；否则能搜到但下载会超时。
+
+```bash
+# 开启 Soulseek 源
+docker run -d --name musicdl-web -p 8000:8000 -p 60000:60000 -p 60001:60001 \
+  -e SOULSEEK_ENABLED=1 -e SLSK_USER=xxx -e SLSK_PASS=xxx \
+  -v $PWD/downloads:/app/downloads -v $PWD/.cache:/app/.cache \
+  musicdl-web:2.0
+```
+
 ## 说明
 
 - 搜索、解析、下载全是上游 [musicdl](https://github.com/CharlesPikachu/musicdl) 在干活，这边只是套壳。
@@ -81,6 +109,8 @@ Windows 直接双击不了，用 `powershell -ExecutionPolicy Bypass -File scrip
 | GET | `/api/stream?id=` | 音频代理，转发 Range，给 `<audio>` 用 |
 | GET | `/api/cover?id=` | 封面代理，只认本次搜索结果 |
 | POST | `/api/download` · `/api/download/stream` | 下载 |
+| GET | `/api/quality/status` | 无损校验索引汇总 |
+| POST | `/api/quality/scan` | 批量校验下载目录（`force`/`limit`） |
 
 </details>
 

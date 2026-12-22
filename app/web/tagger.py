@@ -92,7 +92,7 @@ def _deep_bits(data):
 def write_tags(path, meta, cover=None, lyrics=None):
     """把元数据写入音频文件。
 
-    meta   {"title","artist","album","date","track","disc","genre","comment","albumartist"}
+    meta   {"title","artist","album","date","track","disc","genre","comment","albumartist","isrc"}
     cover  封面原始字节（jpg/png/webp…），None 表示不处理
     lyrics 歌词文本（可含 LRC 时间戳），None 表示不处理
 
@@ -135,12 +135,13 @@ def write_tags(path, meta, cover=None, lyrics=None):
 _ID3_TEXT = {
     "title": "TIT2", "artist": "TPE1", "albumartist": "TPE2", "album": "TALB",
     "date": "TDRC", "genre": "TCON", "track": "TRCK", "disc": "TPOS",
+    "isrc": "TSRC",
 }
 
 
 def _write_id3(path, fields, cover, lyrics, result, container=None):
     from mutagen.id3 import (ID3, APIC, COMM, TIT2, TPE1, TPE2, TALB, TDRC,
-                             TCON, TRCK, TPOS, USLT, PictureType)
+                             TCON, TRCK, TPOS, TSRC, USLT, PictureType)
 
     if container == "wave":
         from mutagen.wave import WAVE
@@ -162,7 +163,8 @@ def _write_id3(path, fields, cover, lyrics, result, container=None):
         audio = None
 
     frame_cls = {"TIT2": TIT2, "TPE1": TPE1, "TPE2": TPE2, "TALB": TALB,
-                 "TDRC": TDRC, "TCON": TCON, "TRCK": TRCK, "TPOS": TPOS}
+                 "TDRC": TDRC, "TCON": TCON, "TRCK": TRCK, "TPOS": TPOS,
+                 "TSRC": TSRC}
     for name, fid in _ID3_TEXT.items():
         val = fields.get(name)
         if not val:
@@ -202,6 +204,7 @@ _VORBIS_KEYS = {
     "title": "TITLE", "artist": "ARTIST", "album": "ALBUM",
     "albumartist": "ALBUMARTIST", "date": "DATE", "genre": "GENRE",
     "track": "TRACKNUMBER", "disc": "DISCNUMBER", "comment": "COMMENT",
+    "isrc": "ISRC",
 }
 
 
@@ -309,6 +312,17 @@ def _write_mp4(path, fields, cover, lyrics, result):
         except Exception:  # noqa: BLE001
             pass
 
+    # ISRC：MP4 没有原生 atom，用 iTunes 风格的 freeform atom
+    if fields.get("isrc"):
+        try:
+            from mutagen.mp4 import MP4FreeForm
+            audio["----:com.apple.iTunes:ISRC"] = [
+                MP4FreeForm(fields["isrc"].encode("utf-8"))
+            ]
+            result["written"].append("isrc")
+        except Exception:  # noqa: BLE001
+            pass
+
     if lyrics:
         audio["\xa9lyr"] = [lyrics]
         result["lyrics"] = True
@@ -337,7 +351,8 @@ def read_tags(path):
             if a.tags:
                 for fid, name in (("TIT2", "title"), ("TPE1", "artist"),
                                   ("TALB", "album"), ("TDRC", "date"),
-                                  ("TCON", "genre"), ("TRCK", "track")):
+                                  ("TCON", "genre"), ("TRCK", "track"),
+                                  ("TSRC", "isrc")):
                     fr = a.tags.get(fid)
                     if fr is not None:
                         out["tags"][name] = str(fr)
@@ -349,7 +364,7 @@ def read_tags(path):
             from mutagen.flac import FLAC
             a = FLAC(path)
             for k in ("TITLE", "ARTIST", "ALBUM", "ALBUMARTIST", "DATE", "GENRE",
-                      "TRACKNUMBER", "COMMENT"):
+                      "TRACKNUMBER", "COMMENT", "ISRC"):
                 if a.get(k):
                     out["tags"][k.lower()] = a[k][0]
             out["lyrics"] = bool(a.get("LYRICS"))
@@ -363,6 +378,12 @@ def read_tags(path):
                               ("\xa9alb", "album"), ("\xa9day", "date")):
                 if a.get(key):
                     out["tags"][name] = str(a[key][0])
+            _isrc_tag = a.get("----:com.apple.iTunes:ISRC")
+            if _isrc_tag:
+                try:
+                    out["tags"]["isrc"] = bytes(_isrc_tag[0]).decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    pass
             out["lyrics"] = bool(a.get("\xa9lyr"))
             out["cover"] = bool(a.get("covr"))
             out.update(bitrate=a.info.bitrate, samplerate=a.info.sample_rate,
@@ -370,7 +391,7 @@ def read_tags(path):
         elif ext in (".ogg", ".oga", ".opus"):
             from mutagen import File
             a = File(path)
-            for k in ("TITLE", "ARTIST", "ALBUM", "DATE"):
+            for k in ("TITLE", "ARTIST", "ALBUM", "DATE", "ISRC"):
                 if a.get(k):
                     out["tags"][k.lower()] = a[k][0]
             out["lyrics"] = bool(a.get("LYRICS"))
@@ -386,7 +407,8 @@ def read_tags(path):
                 for fid, name in (("TIT2", "title"), ("TPE1", "artist"),
                                   ("TPE2", "albumartist"), ("TALB", "album"),
                                   ("TDRC", "date"), ("TCON", "genre"),
-                                  ("TRCK", "track"), ("COMM", "comment")):
+                                  ("TRCK", "track"), ("COMM", "comment"),
+                                  ("TSRC", "isrc")):
                     fr = a.tags.get(fid)
                     if fr is not None:
                         out["tags"][name] = str(fr)
@@ -401,7 +423,8 @@ def read_tags(path):
                 for fid, name in (("TIT2", "title"), ("TPE1", "artist"),
                                   ("TPE2", "albumartist"), ("TALB", "album"),
                                   ("TDRC", "date"), ("TCON", "genre"),
-                                  ("TRCK", "track"), ("COMM", "comment")):
+                                  ("TRCK", "track"), ("COMM", "comment"),
+                                  ("TSRC", "isrc")):
                     fr = a.tags.get(fid)
                     if fr is not None:
                         out["tags"][name] = str(fr)
