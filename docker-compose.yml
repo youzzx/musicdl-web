@@ -1,4 +1,4 @@
-﻿services:
+services:
   musicdl-web:
     build:
       context: .
@@ -6,7 +6,7 @@
       #   args:
       #     DEBIAN_MIRROR: mirrors.tuna.tsinghua.edu.cn
       #     PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
-    image: musicdl-web:2.0
+    image: musicdl-web:2.1-beta
     container_name: musicdl-web
     ports:
       - "8000:8000"

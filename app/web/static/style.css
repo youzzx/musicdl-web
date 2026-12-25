@@ -1978,3 +1978,81 @@ button.dock-circle:active {
   .panel-track { width: 56px; min-width: 56px; }
   .panel-vol input[type="range"] { width: 44px; }
 }
+
+/* ---------- 歌单解析与一键批量下载 ---------- */
+.playlist-card { position: relative; z-index: 19; padding: 0; overflow: hidden; }
+.playlist-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 15px 20px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.playlist-summary::-webkit-details-marker { display: none; }
+.playlist-summary::after {
+  content: "展开";
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.playlist-card details[open] .playlist-summary::after { content: "收起"; }
+.playlist-title { font-size: 15px; font-weight: 650; }
+.playlist-sub { font-size: 12px; color: var(--text-soft); }
+.playlist-body { padding: 0 20px 16px; display: flex; flex-direction: column; gap: 10px; }
+.playlist-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.playlist-row select,
+.playlist-row input[type="text"] {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.52);
+  border: 1px solid var(--ctrl-border);
+  border-radius: 10px;
+  outline: none;
+  padding: 9px 11px;
+}
+.playlist-row select { flex: 0 0 auto; }
+.playlist-row input[type="text"] { flex: 1 1 260px; min-width: 0; }
+.playlist-row select:focus,
+.playlist-row input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.playlist-file { cursor: pointer; }
+.playlist-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+.playlist-head[hidden] { display: none; }
+.playlist-head #playlistName { font-weight: 650; }
+.playlist-head #playlistCount { color: var(--text-soft); }
+.playlist-head #playlistDownload { margin-left: auto; }
+.playlist-tracks {
+  margin: 0;
+  padding: 0 0 0 22px;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.playlist-tracks:empty { display: none; }
+.playlist-tracks li { color: var(--text); line-height: 1.45; }
+.playlist-tracks li .pt-title { font-weight: 600; }
+.playlist-tracks li .pt-artist { margin-left: 8px; color: var(--text-soft); }
+.playlist-tracks li .pt-state { float: right; margin-left: 8px; font-size: 11.5px; color: var(--text-soft); }
+.playlist-tracks li[data-state="searching"] .pt-state { color: #0a5cc4; }
+.playlist-tracks li[data-state="selected"] .pt-state { color: #0a5cc4; }
+.playlist-tracks li[data-state="done"] .pt-state { color: #0b6b3a; }
+.playlist-tracks li[data-state="fail"] .pt-state { color: #9b1c1c; }
+.playlist-tracks li[data-state="skipped"] .pt-state { color: #8a6d00; }
+@media (max-width: 640px) {
+  .playlist-summary { padding: 13px 14px; }
+  .playlist-body { padding: 0 14px 14px; }
+  .playlist-head #playlistDownload { margin-left: 0; }
+}

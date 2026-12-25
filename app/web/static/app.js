@@ -411,6 +411,9 @@
   const cookieHint = $('cookieHint');
   const cookieSave = $('cookieSave');
   const cookieClear = $('cookieClear');
+  const qqOfficialEnabled = $('qqOfficialEnabled');
+  const qqOfficialCookie = $('qqOfficialCookie');
+  const qqOfficialHint = $('qqOfficialHint');
 
   /* 靠夸克 Cookie 的来源只列出来（它们共用上面那一个输入框） */
   function renderQuarkTags(list) {
@@ -473,10 +476,16 @@
   let cookiesSig = '';
 
   function applyCookies(d) {
-    const sig = JSON.stringify([d.quark, d.quark_scope, d.quark_slots, d.slots]);
+    const sig = JSON.stringify([d.quark, d.quark_scope, d.quark_slots, d.slots, d.qq_official]);
     if (sig === cookiesSig) return false;      // 内容一致，跳过（也保住用户正在输入的内容）
     cookiesSig = sig;
     quarkCookie.value = d.quark || '';
+    const oq = d.qq_official || {};
+    qqOfficialEnabled.checked = !!oq.enabled;
+    qqOfficialCookie.value = oq.cookie || '';
+    qqOfficialHint.textContent = oq.enabled && !oq.cookie
+      ? '已开启，但还没填 Cookie；未填时仍按普通解析处理'
+      : '';
     renderQuarkTags(d.quark_slots);
     renderCookieSlots(d.slots || []);
     /* 说明性文案一律不写：缺少的夸克来源由下面那排标签自证，其他平台看有没有输入框即可 */
@@ -534,14 +543,23 @@
   }
 
   cookieSave.addEventListener('click', () => {
-    saveCookies({ quark: quarkCookie.value.trim(), sources: collectCookieSlots() }, '凭证已保存');
+    saveCookies({
+      quark: quarkCookie.value.trim(),
+      sources: collectCookieSlots(),
+      qq_official: {
+        enabled: qqOfficialEnabled.checked,
+        cookie: qqOfficialCookie.value.trim(),
+      },
+    }, '凭证已保存');
   });
 
   cookieClear.addEventListener('click', () => {
     if (!confirm('确定清空全部已保存的 Cookie？')) return;
     quarkCookie.value = '';
     cookieSlots.querySelectorAll('input[data-src]').forEach((i) => { i.value = ''; });
-    saveCookies({ quark: '', sources: {} }, '凭证已清空');
+    qqOfficialEnabled.checked = false;
+    qqOfficialCookie.value = '';
+    saveCookies({ quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } }, '凭证已清空');
   });
 
   /* ---------- AI 翻译设置 ---------- */
@@ -1835,7 +1853,236 @@
     return { ok, bad, total: songs.length };
   }
 
+  /* ---------- 歌单解析与一键批量下载 ---------- */
+  const playlistSource = $('playlistSource');
+  const playlistUrl = $('playlistUrl');
+  const playlistText = $('playlistText');
+  const playlistFile = $('playlistFile');
+  const playlistParse = $('playlistParse');
+  const playlistHint = $('playlistHint');
+  const playlistHead = $('playlistHead');
+  const playlistName = $('playlistName');
+  const playlistCount = $('playlistCount');
+  const playlistDownload = $('playlistDownload');
+  const playlistTracks = $('playlistTracks');
+  let playlistParsed = null;
+  let playlistRunning = false;
+
+  function syncPlaylistMode() {
+    const isTxt = playlistSource.value === 'txt';
+    playlistText.hidden = !isTxt;
+    playlistUrl.hidden = isTxt;
+    playlistText.placeholder = '每行一首：歌名 - 歌手，例如\n晴天 - 周杰伦\n泡沫 (Live) - G.E.M. 邓紫棋';
+  }
+  function playlistValue() {
+    return playlistSource.value === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
+  }
+  function showPlaylistParsed(data) {
+    playlistParsed = data;
+    const tracks = data.tracks || [];
+    playlistHead.hidden = !tracks.length;
+    playlistName.textContent = data.name || '歌单';
+    playlistCount.textContent = ` · ${tracks.length} 首`;
+    playlistTracks.innerHTML = '';
+    tracks.forEach((t, i) => {
+      const li = document.createElement('li');
+      li.dataset.index = String(i);
+      li.dataset.state = 'pending';
+      const artists = (t.artists || []).join(' / ') || '未知歌手';
+      const ver = t.version ? ` [${t.version}]` : '';
+      li.innerHTML = `<span class="pt-title">${escapeHtml(t.title || '(未知)')}${escapeHtml(ver)}</span>` +
+        `<span class="pt-artist">${escapeHtml(artists)}</span>` +
+        `<span class="pt-state">等待</span>`;
+      playlistTracks.appendChild(li);
+    });
+  }
+  function setTrackState(index, state, text) {
+    const li = playlistTracks.querySelector(`li[data-index="${index}"]`);
+    if (!li) return;
+    li.dataset.state = state;
+    const el = li.querySelector('.pt-state');
+    if (el) el.textContent = text || '';
+  }
+
+  playlistSource.addEventListener('change', () => {
+    syncPlaylistMode();
+    playlistParsed = null;
+    playlistHead.hidden = true;
+    playlistTracks.innerHTML = '';
+    playlistHint.textContent = '';
+    playlistHint.className = 'hint';
+  });
+  playlistFile.addEventListener('change', async () => {
+    const f = playlistFile.files && playlistFile.files[0];
+    if (!f) return;
+    playlistSource.value = 'txt';
+    syncPlaylistMode();
+    try {
+      playlistText.value = await f.text();
+      playlistHint.textContent = `已读取 ${f.name}`;
+      playlistHint.className = 'hint ok';
+    } catch (err) {
+      playlistHint.textContent = '读取文件失败：' + err.message;
+      playlistHint.className = 'hint err';
+    }
+  });
+  playlistParse.addEventListener('click', async () => {
+    const source = playlistSource.value;
+    const value = playlistValue();
+    playlistHint.className = 'hint';
+    if (!value) {
+      playlistHint.textContent = source === 'txt' ? '请粘贴或导入 TXT 歌单' : '请填写歌单链接或歌单 ID';
+      playlistHint.className = 'hint err';
+      return;
+    }
+    playlistParse.disabled = true;
+    const old = playlistParse.textContent;
+    playlistParse.textContent = '解析中…';
+    playlistHint.textContent = '正在解析歌单…';
+    try {
+      const resp = await fetch('/api/playlist/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, value }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'HTTP ' + resp.status);
+      showPlaylistParsed(data);
+      playlistHint.textContent = `已解析「${data.name}」，共 ${(data.tracks || []).length} 首`;
+      playlistHint.className = 'hint ok';
+      setStatus(`歌单已解析：${data.name}（${(data.tracks || []).length} 首）`);
+    } catch (err) {
+      playlistParsed = null;
+      playlistHead.hidden = true;
+      playlistTracks.innerHTML = '';
+      playlistHint.textContent = '解析失败：' + err.message;
+      playlistHint.className = 'hint err';
+    } finally {
+      playlistParse.disabled = false;
+      playlistParse.textContent = old;
+    }
+  });
+
+  playlistDownload.addEventListener('click', async () => {
+    if (playlistRunning || !playlistParsed) return;
+    const source = playlistSource.value;
+    const value = playlistValue();
+    if (!value) return;
+    playlistRunning = true;
+    playlistDownload.disabled = true;
+    const oldLabel = playlistDownload.textContent;
+    playlistDownload.textContent = '批量下载中…';
+    playlistHint.textContent = '开始逐首搜索、匹配、下载、刮削、翻译、重命名…';
+    playlistHint.className = 'hint';
+    dlResetBatch();
+    dlCurrentId = '__playlist__';
+    const total = (playlistParsed.tracks || []).length;
+    dlTasks = [{ id: '__playlist__', title: playlistParsed.name || '歌单', artist: `${total} 首`,
+                 source: '', status: 'running', pct: 0, stage: '准备中', error: '', fname: '' }];
+    dlRenderQueue();
+    dlRenderTask();
+    const setPlaylistTask = (status, pct, stage, error) => {
+      const t = dlTasks[0];
+      if (!t) return;
+      t.status = status;
+      t.pct = pct;
+      t.stage = stage || t.stage;
+      if (error) t.error = error;
+      dlRenderTask();
+      dlRenderQueue();
+      dlRefreshStatus();
+    };
+    let doneN = 0, failN = 0, skipN = 0, finished = null;
+    const onTrack = (idx, state, text) => setTrackState(idx, state, text);
+    const handle = (e) => {
+      switch (e.type) {
+        case 'playlist':
+          dlLog(`歌单「${e.name}」共 ${e.total} 首 · 来源 ${e.source}`, 'head');
+          playlistCount.textContent = ` · 0 / ${e.total}`;
+          break;
+        case 'log': dlLog(e.text, 'dim'); break;
+        case 'track_start':
+          dlLog(`▶ ${e.index + 1}/${e.total} ${e.text}`, 'head');
+          setPlaylistTask('running', Math.round(100 * e.index / (e.total || 1)), `搜索 ${e.index + 1}/${e.total}`);
+          onTrack(e.index, 'searching', '搜索中');
+          break;
+        case 'track_selected':
+          dlLog(`  ✓ 命中：${e.text}`, 'ok');
+          onTrack(e.index, 'selected', `${e.ext || ''} ${e.file_size || ''}`.trim() || '已命中');
+          setPlaylistTask('running', Math.round(100 * (e.index + 0.5) / (e.total || 1)), `下载 ${e.index + 1}/${e.total}`);
+          break;
+        case 'track_done':
+          doneN += 1;
+          dlLog(`✓ ${e.index + 1}/${e.total} ${e.text}`, 'ok');
+          onTrack(e.index, 'done', '完成');
+          playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
+          break;
+        case 'track_skipped':
+          skipN += 1;
+          dlLog(`⚠ 跳过 ${e.index + 1}：${e.error}`, 'warn');
+          onTrack(e.index, 'skipped', '跳过：' + e.error);
+          playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
+          break;
+        case 'track_error':
+          failN += 1;
+          dlLog(`✗ ${e.index + 1}/${e.total} ${e.text}`, 'err');
+          onTrack(e.index, 'fail', '失败：' + (e.error || ''));
+          playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
+          break;
+        case 'fatal': throw new Error(e.error || '批量下载失败');
+        case 'finished': finished = e; break;
+        default: break;
+      }
+    };
+    try {
+      const resp = await fetch('/api/playlist/download/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, value }),
+      });
+      if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value: chunk } = await reader.read();
+        if (done) break;
+        buf += dec.decode(chunk, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (!raw.trim()) continue;
+          let evt = null;
+          try { evt = JSON.parse(raw); } catch { continue; }
+          if (evt) handle(evt);
+        }
+      }
+      if (finished) {
+        setPlaylistTask('done', 100, '完成');
+        dlLog(`歌单完成：成功 ${finished.ok} · 失败 ${finished.failed} · 跳过 ${finished.skipped} · 共 ${finished.total}（${finished.elapsed}s）`, 'head');
+        playlistHint.textContent = `完成：成功 ${finished.ok}，失败 ${finished.failed}，跳过 ${finished.skipped}，共 ${finished.total}`;
+        playlistHint.className = 'hint' + (finished.failed || finished.skipped ? '' : ' ok');
+        setStatus(`歌单下载结束：成功 ${finished.ok} / ${finished.total}`, finished.failed ? 'warn' : 'ok');
+      } else {
+        setPlaylistTask('fail', 100, '已结束', '未收到完成事件');
+      }
+    } catch (err) {
+      setPlaylistTask('fail', 100, '失败', String((err && err.message) || err));
+      dlLog('✗ 歌单任务异常：' + ((err && err.message) || err), 'err');
+      playlistHint.textContent = '批量下载异常：' + ((err && err.message) || err);
+      playlistHint.className = 'hint err';
+      setStatus('歌单下载失败：' + ((err && err.message) || err), 'err');
+    } finally {
+      playlistRunning = false;
+      playlistDownload.disabled = false;
+      playlistDownload.textContent = oldLabel;
+      dlCurrentId = null;
+    }
+  });
+
   /* ---------- 初始化 ---------- */
+  syncPlaylistMode();
   applyBackground();
   applyFilters();
   applyOpacity();
