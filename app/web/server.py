@@ -84,11 +84,12 @@ try:
 except Exception as exc:  # noqa: BLE001
     MUSICDL_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
-# 标签写入、同源刮削、AI 翻译与歌单解析（与本文件同目录）
-import playlist  # noqa: E402
+# 标签写入、同源刮削与 AI 翻译（与本文件同目录）
 import scraper  # noqa: E402
 import tagger  # noqa: E402
 import translator  # noqa: E402
+import quality  # noqa: E402
+import soulseek_source  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -106,46 +107,28 @@ _CRED_LOCK = threading.Lock()
 
 
 def load_credentials():
-    """读取用户凭证。返回 {"quark": str, "sources": {来源名: cookie}, "qq_official": {enabled, cookie}}。"""
+    """读取用户凭证。返回 {"quark": str, "sources": {来源名: cookie}}。"""
     try:
         with open(CREDENTIALS_FILE, "r", encoding="utf-8") as fh:
             obj = json.load(fh)
         if isinstance(obj, dict):
-            oq = obj.get("qq_official") if isinstance(obj.get("qq_official"), dict) else {}
             return {
                 "quark": str(obj.get("quark") or "").strip(),
                 "sources": {k: str(v).strip()
                             for k, v in (obj.get("sources") or {}).items() if str(v).strip()},
-                "qq_official": {
-                    "enabled": bool(oq.get("enabled")),
-                    "cookie": str(oq.get("cookie") or "").strip(),
-                },
             }
     except Exception:  # noqa: BLE001
         pass
-    return {"quark": "", "sources": {}, "qq_official": {"enabled": False, "cookie": ""}}
-
-
-def qq_official_active(creds=None):
-    """官方解析是否真正可用：开关打开且填了 cookie。"""
-    creds = creds if creds is not None else load_credentials()
-    oq = creds.get("qq_official") or {}
-    return bool(oq.get("enabled") and oq.get("cookie"))
+    return {"quark": "", "sources": {}}
 
 
 def save_credentials(obj):
     """保存凭证，并让可用性探测与客户端缓存失效。"""
     global _UNAVAILABLE_CACHE
-    obj = obj or {}
-    oq = obj.get("qq_official") if isinstance(obj.get("qq_official"), dict) else {}
     data = {
-        "quark": str(obj.get("quark") or "").strip(),
+        "quark": str((obj or {}).get("quark") or "").strip(),
         "sources": {k: str(v).strip()
-                    for k, v in (obj.get("sources") or {}).items() if str(v).strip()},
-        "qq_official": {
-            "enabled": bool(oq.get("enabled")),
-            "cookie": str(oq.get("cookie") or "").strip(),
-        },
+                    for k, v in ((obj or {}).get("sources") or {}).items() if str(v).strip()},
     }
     with _CRED_LOCK:
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -161,18 +144,11 @@ def save_credentials(obj):
     return data
 
 
-def _source_cfg(source, creds=None, qq_official=False):
-    """构造单个来源的 init cfg：work_dir + 用户填写的凭证。
-
-    qq_official=True 且凭证里开了 QQ 官方解析时，QQMusicClient 只使用用户填写的
-    QQ 会员 Cookie（musicdl 检测到 cookie 会走官方 vkey 接口）；否则沿用旧来源 Cookie。
-    官方解析失败时由调用方用 qq_official=False 重建普通客户端回退。
-    """
+def _source_cfg(source, creds=None):
+    """构造单个来源的 init cfg：work_dir + 用户填写的凭证。"""
     creds = creds if creds is not None else load_credentials()
     cfg = {"work_dir": OUTPUT_DIR}
     ck = (creds.get("sources") or {}).get(source)
-    if source == "QQMusicClient" and qq_official and qq_official_active(creds):
-        ck = (creds.get("qq_official") or {}).get("cookie")
     if ck:
         cfg["default_search_cookies"] = ck
         cfg["default_download_cookies"] = ck
@@ -259,8 +235,6 @@ def credentials_payload():
         "unavailable_total": len(unavail),
         # 夸克凭证影响的来源数（这类来源的歌曲都存在夸克网盘）
         "quark_scope": _quark_scope(),
-        # QQ 音乐官方解析：开关 + 用户填写的会员 Cookie（不回传掩码，用户自己填写）
-        "qq_official": creds.get("qq_official", {"enabled": False, "cookie": ""}),
     }
 
 
@@ -293,6 +267,10 @@ def _parse_registered_sources():
 
 
 SOURCES = _parse_registered_sources()
+
+# 外挂来源：不走 musicdl 的 MusicClient 构建链，搜索/下载由 server 自己分派
+SOULSEEK = soulseek_source.SoulseekService(CACHE_DIR)
+EXTRA_SOURCES = ["Soulseek"] if SOULSEEK.available() else []
 
 # ---------------------------------------------------------------------------
 # 运行时探测：找出所有"未配置凭证/依赖就无法初始化"的来源。
@@ -362,7 +340,7 @@ def discover_unavailable():
 
 def available_sources():
     unavail = discover_unavailable()
-    return [s for s in SOURCES if s not in unavail]
+    return [s for s in SOURCES if s not in unavail] + list(EXTRA_SOURCES)
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +506,50 @@ def _norm_text(s):
     return re.sub(r"\s+", " ", t).strip()
 
 
+# ---------------------------------------------------------------------------
+# ISRC：12 位「2 字母国家码 + 3 位注册者 + 2 位年份 + 5 位序号」，去重时最高优先级
+# ---------------------------------------------------------------------------
+_ISRC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+
+
+def _norm_isrc(v):
+    """归一成 12 位大写；不合法返回空串。"""
+    s = re.sub(r"[^A-Za-z0-9]", "", str(v or "")).upper()
+    return s if _ISRC_RE.match(s) else ""
+
+
+def _find_isrc(obj, depth=0):
+    """在 SongInfo.raw_data 里递归挖 ISRC（各来源字段名不同）。"""
+    if obj is None or depth > 5:
+        return ""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if "isrc" in str(k).lower().replace("_", ""):
+                got = _norm_isrc(v)
+                if got:
+                    return got
+        for v in obj.values():
+            got = _find_isrc(v, depth + 1)
+            if got:
+                return got
+    elif isinstance(obj, (list, tuple)):
+        for v in obj[:40]:
+            got = _find_isrc(v, depth + 1)
+            if got:
+                return got
+    return ""
+
+
+def _song_isrc(song):
+    """取一首歌的 ISRC：优先属性，其次 raw_data。"""
+    if song is None:
+        return ""
+    got = _norm_isrc(getattr(song, "isrc", "") or "")
+    if got:
+        return got
+    return _find_isrc(getattr(song, "raw_data", None))
+
+
 def _lib_signature():
     """目录指纹：文件名 + 大小 + mtime。变了才重建索引，否则每首歌都读标签太慢。"""
     root = os.path.abspath(OUTPUT_DIR)
@@ -579,6 +601,8 @@ def _build_library():
             "title": title or stem,
             "artist": artist,
             "album": album,
+            "isrc": _norm_isrc(tags.get("isrc") or ""),
+            "verdict": (quality.index_for(path) or {}).get("verdict"),
         })
     return items
 
@@ -606,6 +630,21 @@ def _conflicts_for(song, item):
     want_artist = _norm_text(getattr(song, "singers", "") or getattr(song, "artist", ""))
     want_album = _norm_text(getattr(song, "album", ""))
     conf = []
+
+    # 0) ISRC 命中（最高优先级）：两边都带合法 ISRC 且相等，直接判同一首
+    want_isrc = _song_isrc(song)
+    item_isrc = _norm_isrc(item.get("isrc"))
+    if want_isrc and item_isrc and want_isrc == item_isrc:
+        conf.append("ISRC")
+        item_artist0 = _norm_text(item["artist"])
+        item_album0 = _norm_text(item["album"])
+        if want_artist and item_artist0 and (want_artist == item_artist0
+                                             or want_artist in item_artist0
+                                             or item_artist0 in want_artist):
+            conf.append("艺术家")
+        if want_album and item_album0 and want_album == item_album0:
+            conf.append("专辑")
+        return conf
 
     # 1) 文件名命中：现有文件是「标题_歌手.ext」，按标题段比对，并加长度比例约束，
     #    免得「Where」这种短词把「Where Did You Go」整片吃掉
@@ -657,6 +696,8 @@ def check_duplicates(pairs):
                     "title": item["title"],
                     "artist": item["artist"],
                     "album": item["album"],
+                    "isrc": item.get("isrc") or "",
+                    "verdict": item.get("verdict"),
                     "conflicts": conf,
                 })
         out.append({
@@ -782,6 +823,13 @@ def _postprocess_downloaded(audio_path, song, client=None, progress=None):
     elif lyrics:
         say("AI 翻译：未启用，跳过")
 
+    # 2.9) ISRC：有就写进标签，下载前/下载后都能用它去重
+    if song is not None:
+        isrc = _song_isrc(song)
+        if isrc:
+            meta["isrc"] = isrc
+            say(f"ISRC：{isrc}")
+
     # 3) 写标签
     size_before = os.path.getsize(audio_path) if os.path.isfile(audio_path) else -1
     w = tagger.write_tags(audio_path, meta, cover=cover, lyrics=lyrics)
@@ -833,6 +881,20 @@ def _postprocess_downloaded(audio_path, song, client=None, progress=None):
     return result
 
 
+def _soulseek_download(song, progress=None):
+    """Soulseek 下载：落到缓存目录后把 save_path 塞回曲目对象，返回 [song]。"""
+    def cb(done, total, state):
+        if progress:
+            total = total or 0
+            pct = f"{done * 100 // total}%" if total else "?"
+            progress(f"Soulseek {state} {done / 1048576:.1f}/"
+                     f"{total / 1048576:.1f} MB ({pct})")
+
+    path = SOULSEEK.download(song, progress=cb)
+    song.save_path = path
+    return [song]
+
+
 def _finalize_download(song, downloaded, client=None, progress=None):
     """下载后处理（同源刮削 + AI 翻译 + 写标签）+ 拍平 + 清理。"""
     saved = []
@@ -841,9 +903,16 @@ def _finalize_download(song, downloaded, client=None, progress=None):
         info = _postprocess_downloaded(getattr(d, "save_path", None),
                                        d if d is not None else song, client,
                                        progress=progress)
+        flat_path = _flatten_output(info["path"])
+        qres = None
+        try:
+            qres = quality.analyze(flat_path, force=True) if flat_path else None
+        except Exception:  # noqa: BLE001
+            qres = None
         saved.append({
             "song_name": getattr(d, "song_name", None) or getattr(song, "song_name", None),
-            "save_path": _flatten_output(info["path"]),
+            "save_path": flat_path,
+            "quality": qres,
             "lyrics_embedded": info["lyrics_embedded"],
             "cover_embedded": info["cover_embedded"],
             "tags_written": info["tags_written"],
@@ -887,17 +956,12 @@ def _cache_song(source, song):
     return rid
 
 
-def get_client(sources, qq_official=False, search_size=None):
-    """构造/复用 MusicClient。qq_official=True 时 QQ 源注入官方会员 Cookie。"""
+def get_client(sources):
+    key = tuple(sorted(sources))
     creds = load_credentials()
-    use_official = bool(qq_official and "QQMusicClient" in sources and qq_official_active(creds))
-    key = (tuple(sorted(sources)), bool(use_official), int(search_size or 0))
     with CLIENT_CACHE_LOCK:
         if key not in CLIENT_CACHE:
-            cfg = {s: _source_cfg(s, creds, qq_official=use_official) for s in sources}
-            if search_size:
-                for s in sources:
-                    cfg[s]["search_size_per_source"] = int(search_size)
+            cfg = {s: _source_cfg(s, creds) for s in sources}
             CLIENT_CACHE[key] = _musicdl.MusicClient(
                 music_sources=list(sources), init_music_clients_cfg=cfg)
         return CLIENT_CACHE[key]
@@ -922,6 +986,7 @@ def serialize_song(song, rid):
         "duration": song.duration,
         "cover_url": song.cover_url,
         "previewable": _is_previewable(song),
+        "isrc": _song_isrc(song),
     }
 
 
@@ -950,155 +1015,6 @@ def _gzip_cached(path, body, mtime):
 
 
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# 歌单：解析 → 逐首搜索匹配 → 音质优先下载 → 既有后处理（刮削/翻译/重命名）
-# ---------------------------------------------------------------------------
-PLAYLIST_PREFERRED = {
-    "qq": ["QQMusicClient"],
-    "netease": ["NeteaseMusicClient"],
-    "kugou": ["KugouMusicClient"],
-}
-PLAYLIST_FALLBACK = ["QQMusicClient", "NeteaseMusicClient", "KugouMusicClient"]
-PLAYLIST_SEARCH_SIZE = 20          # 每个来源多取一些，给版本/歌手匹配留余量
-PLAYLIST_TRACK_TIMEOUT = float(os.environ.get("MUSICDL_PLAYLIST_TRACK_TIMEOUT", "180"))
-
-
-def _playlist_sources_for(parsed_source, available):
-    """按歌单来源选主力来源；主力不可用时退回通用三源。始终只保留可用且已注册的。"""
-    want = list(PLAYLIST_PREFERRED.get(parsed_source, [])) + list(PLAYLIST_FALLBACK)
-    out = []
-    for s in want:
-        if s in available and s not in out:
-            out.append(s)
-    return out
-
-
-def playlist_source_for(rid, cache=None):
-    """把歌单来源映射到下载时优先使用的客户端来源（与现有搜索来源同一命名）。"""
-    m = {"qq": "QQMusicClient", "netease": "NeteaseMusicClient", "kugou": "KugouMusicClient"}
-    return m.get(rid)
-
-
-def _playlist_search_tracks(tracks, sources, official, emit=None):
-    """逐首搜索并匹配。返回 [{track, chosen(可空), candidates, error}]。"""
-    avail = available_sources()
-    srcs = [s for s in sources if s in avail]
-    if not srcs:
-        return [{"track": t, "chosen": None, "candidates": [],
-                 "error": "没有可用的音乐来源"} for t in tracks]
-    out = []
-    # 歌单批量只需要小批量：各来源并发搜索 + 总预算超时，慢源不拖垮整份歌单
-    for idx, t in enumerate(tracks):
-        if emit:
-            emit({"type": "track_search", "index": idx, "total": len(tracks),
-                  "track": t, "text": f"搜索 {idx + 1}/{len(tracks)}：{t.get('raw_title') or t.get('title')}"})
-        candidates = []
-        errors = []
-        keyword = " ".join([t.get("title") or "", (t.get("artists") or [""])[0] or ""]).strip()
-
-        def run_src(src):
-            # 上游搜索有「快速空返回」抖动（实测 QQ 有时 0.4s 回 0 条），空结果重试两次
-            try:
-                client = get_client([src], qq_official=official, search_size=PLAYLIST_SEARCH_SIZE)
-                last_err = None
-                for attempt in range(3):
-                    try:
-                        songs = _search_one_source(client, src, keyword) or []
-                    except Exception as exc:  # noqa: BLE001
-                        songs = []
-                        last_err = f"{src}: {type(exc).__name__}: {exc}"
-                    if songs:
-                        return src, songs, None
-                    if attempt < 2:
-                        time.sleep(1.5)
-                return src, [], last_err
-            except Exception as exc:  # noqa: BLE001
-                return src, [], f"{src}: {type(exc).__name__}: {exc}"
-
-        from concurrent.futures import ThreadPoolExecutor, wait as _wait
-        pool = ThreadPoolExecutor(max_workers=max(1, len(srcs)))
-        futs = {pool.submit(run_src, src): src for src in srcs}
-        done, pending = _wait(list(futs), timeout=PLAYLIST_TRACK_TIMEOUT)
-        for f in done:
-            src, songs, err = f.result()
-            if err:
-                errors.append(err)
-                continue
-            for song in songs:
-                if not getattr(song, "with_valid_download_url", False):
-                    continue
-                candidates.append({
-                    "song": song,
-                    "song_name": getattr(song, "song_name", ""),
-                    "singers": getattr(song, "singers", ""),
-                    "album": getattr(song, "album", ""),
-                    "ext": getattr(song, "ext", ""),
-                    "file_size": getattr(song, "file_size", ""),
-                    "source": getattr(song, "source", ""),
-                    "query_source": src,
-                })
-            if emit and songs:
-                emit({"type": "log", "text": f"  {src} 返回 {len(songs)} 条"})
-        for f in pending:
-            errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
-        pool.shutdown(wait=False, cancel_futures=True)
-        if not candidates:
-            out.append({"track": t, "chosen": None, "candidates": [],
-                        "error": "；".join(errors) or "所有来源均未搜到可用资源"})
-            continue
-        best, ranked = playlist.pick_best(candidates, t)
-        if not best:
-            out.append({"track": t, "chosen": None, "candidates": candidates[:8],
-                        "error": "有搜索结果，但没有命中歌名/版本/歌手的目标歌曲"})
-            continue
-        out.append({"track": t, "chosen": best, "candidates": ranked[:8], "error": ""})
-    return out
-
-
-def _playlist_download_one(track_info, official=False, progress=None):
-    """下载单首并走既有后处理。返回 {ok, saved, path, error}。"""
-    def say(msg):
-        if progress:
-            try:
-                progress(msg)
-            except Exception:  # noqa: BLE001
-                pass
-    t = track_info["track"]
-    chosen = track_info.get("chosen")
-    if not chosen:
-        return {"ok": False, "saved": None, "error": track_info.get("error") or "未命中目标歌曲"}
-    candidates = track_info.get("candidates") or [chosen]
-    last_err = ""
-    for rank, cand in enumerate(candidates):
-        song = cand.get("song") if isinstance(cand, dict) else cand
-        if song is None:
-            continue
-        say(f"选择资源：{getattr(song, 'source', '')} · {getattr(song, 'ext', '')} · "
-            f"{getattr(song, 'file_size', '')}（第 {rank + 1} 候选）")
-        try:
-            client = get_client([getattr(song, "source") or "QQMusicClient"],
-                                qq_official=official, search_size=PLAYLIST_SEARCH_SIZE)
-            downloaded = client.download(song_infos=[song])
-        except Exception as exc:  # noqa: BLE001
-            last_err = f"下载异常：{type(exc).__name__}: {exc}"
-            say(last_err)
-            continue
-        if not downloaded:
-            last_err = "下载结果为空"
-            say(last_err)
-            continue
-        try:
-            saved = _finalize_download(song, downloaded, client, progress=progress)
-        except Exception as exc:  # noqa: BLE001
-            last_err = f"后处理异常：{type(exc).__name__}: {exc}"
-            say(last_err)
-            continue
-        if saved:
-            return {"ok": True, "saved": saved, "error": ""}
-        last_err = "后处理没有产出文件"
-    return {"ok": False, "saved": None, "error": last_err or "下载失败"}
-
-
 # HTTP 处理器
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
@@ -1393,15 +1309,22 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/health":
             self._send_json(200, {
                 "ready": MUSICDL_AVAILABLE,
-                "sources": len(SOURCES),
+                "sources": len(SOURCES) + len(EXTRA_SOURCES),
                 "output_dir": OUTPUT_DIR,
                 "error": MUSICDL_IMPORT_ERROR or None,
+                "quality": quality.index_summary(),
+                "soulseek": {"available": SOULSEEK.available(),
+                             "reason": SOULSEEK.unavailable_reason()},
             })
+        elif path == "/api/quality/status":
+            self._send_json(200, quality.index_summary())
         elif path == "/api/sources":
             unavail = discover_unavailable()
             self._send_json(200, {
-                "sources": [s for s in SOURCES if s not in unavail],
+                "sources": [s for s in SOURCES if s not in unavail] + list(EXTRA_SOURCES),
                 "unavailable": unavail,
+                "soulseek": {"available": SOULSEEK.available(),
+                             "reason": SOULSEEK.unavailable_reason()},
             })
         elif path == "/api/cookies":
             self._send_json(200, credentials_payload())
@@ -1433,10 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
             self._download_stream(body)
         elif path == "/api/check-duplicates":
             self._check_duplicates(body)
-        elif path == "/api/playlist/parse":
-            self._playlist_parse(body)
-        elif path == "/api/playlist/download/stream":
-            self._playlist_download_stream(body)
+        elif path == "/api/quality/scan":
+            self._quality_scan(body)
         elif path == "/api/cookies":
             self._save_cookies(body)
         elif path == "/api/ai":
@@ -1459,19 +1380,35 @@ class Handler(BaseHTTPRequestHandler):
         if not valid:
             self._send_json(400, {"error": "无有效来源", "detail": f"valid sources are {available_sources()}"})
             return
+        dl_valid = [s for s in valid if s not in EXTRA_SOURCES]
+        ext_valid = [s for s in valid if s in EXTRA_SOURCES]
+        results, errors = [], {}
+        raw = {}
         try:
-            client = get_client(valid)
-            raw = client.search(keyword=keyword)   # dict[source -> list[SongInfo]]
+            if dl_valid:
+                client = get_client(dl_valid)
+                raw = client.search(keyword=keyword)   # dict[source -> list[SongInfo]]
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"搜索异常：{type(exc).__name__}: {exc}"})
             return
-
-        results = []
         with SEARCH_CACHE_LOCK:
             for src, songs in (raw or {}).items():
                 for song in songs or []:
                     results.append(serialize_song(song, _cache_song(src, song)))
-        self._send_json(200, {"results": results})
+        # 外挂源（Soulseek）：独立分派，单个失败不影响其它来源
+        for s in ext_valid:
+            try:
+                songs = SOULSEEK.search(keyword)
+            except Exception as exc:  # noqa: BLE001
+                errors[s] = f"{type(exc).__name__}: {exc}"
+                continue
+            with SEARCH_CACHE_LOCK:
+                for song in songs or []:
+                    results.append(serialize_song(song, _cache_song(s, song)))
+        if not results and errors:
+            self._send_json(500, {"error": "搜索异常", "detail": errors})
+            return
+        self._send_json(200, {"results": results, "errors": errors or None})
 
     def _search_stream(self, body):
         """NDJSON 流式搜索：先实时吐运行过程（musicdl 日志 + 每来源进度），最后吐结果。"""
@@ -1501,11 +1438,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         emit({"type": "phase", "text": f"关键字「{keyword}」· {len(valid)} 个来源 · 输出 {OUTPUT_DIR}"})
-        try:
-            client = get_client(valid)
-        except Exception as exc:  # noqa: BLE001
-            emit({"type": "fatal", "error": f"客户端初始化失败：{type(exc).__name__}: {exc}"})
-            return
+        dl_valid = [s for s in valid if s not in EXTRA_SOURCES]
+        client = None
+        if dl_valid:
+            try:
+                client = get_client(dl_valid)
+            except Exception as exc:  # noqa: BLE001
+                emit({"type": "fatal", "error": f"客户端初始化失败：{type(exc).__name__}: {exc}"})
+                return
 
         log_fp = _open_log_tail()
         t0 = time.time()
@@ -1514,6 +1454,8 @@ class Handler(BaseHTTPRequestHandler):
         def run_source(src):
             st = time.time()
             try:
+                if src in EXTRA_SOURCES:
+                    return src, (SOULSEEK.search(keyword) or []), time.time() - st, None
                 return src, (_search_one_source(client, src, keyword) or []), time.time() - st, None
             except Exception as exc:  # noqa: BLE001
                 return src, None, time.time() - st, f"{type(exc).__name__}: {exc}"
@@ -1595,8 +1537,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(503, {"error": "musicdl 依赖未安装"})
             return
         save_credentials({"quark": body.get("quark") or "",
-                          "sources": body.get("sources") or {},
-                          "qq_official": body.get("qq_official") or {}})
+                          "sources": body.get("sources") or {}})
         unavail = discover_unavailable()          # 重新跑一遍探测
         payload = credentials_payload()
         payload["available"] = len([s for s in SOURCES if s not in unavail])
@@ -1641,6 +1582,31 @@ class Handler(BaseHTTPRequestHandler):
         ok, msg = translator.test_config(cfg)
         self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
 
+    def _quality_scan(self, body):
+        """批量校验 OUTPUT_DIR 下的音频是否真无损。"""
+        try:
+            limit = int(body.get("limit") or 200)
+        except (TypeError, ValueError):
+            limit = 200
+        limit = max(1, min(limit, 5000))
+        force = bool(body.get("force"))
+        results = []
+        summary = {"true_lossless": 0, "lossy_transcoded": 0, "lossy": 0, "unknown": 0}
+        try:
+            for res in quality.scan(OUTPUT_DIR, limit=limit, force=force):
+                results.append(res)
+                v = res.get("verdict") or "unknown"
+                summary[v] = summary.get(v, 0) + 1
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(500, {"error": f"扫描异常：{type(exc).__name__}: {exc}"})
+            return
+        self._send_json(200, {
+            "results": results,
+            "summary": summary,
+            "index": quality.INDEX_FILE,
+            "output_dir": OUTPUT_DIR,
+        })
+
     def _check_duplicates(self, body):
         """下载前查重：前端把待下载条目的 id 列表发来，服务端比对曲库。
 
@@ -1679,149 +1645,6 @@ class Handler(BaseHTTPRequestHandler):
             payload["warning"] = "部分结果已过期，请重新搜索后再下载"
         self._send_json(200, payload)
 
-    def _playlist_parse(self, body):
-        """解析歌单（QQ / 网易云 / 酷狗 / TXT），返回统一曲目清单。"""
-        source = str(body.get("source") or "").strip().lower()
-        value = body.get("value")
-        if value is None:
-            value = body.get("text") if source == "txt" else body.get("url")
-        value = str(value or "").strip()
-        if not source or not value:
-            self._send_json(400, {"error": "source 与 value 均为必填"})
-            return
-        try:
-            parsed = playlist.parse_playlist(source, value)
-        except Exception as exc:  # noqa: BLE001
-            self._send_json(400, {"error": f"歌单解析失败：{type(exc).__name__}: {exc}"})
-            return
-        self._send_json(200, parsed)
-
-    def _playlist_download_stream(self, body):
-        """批量：歌单逐首搜索→匹配→下载→刮削→翻译→重命名。单首失败跳过，不中断整单。"""
-        def emit(obj):
-            try:
-                self.wfile.write((json.dumps(obj, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
-                self.wfile.flush()
-                return True
-            except Exception:  # noqa: BLE001
-                return False
-
-        self.send_response(200)
-        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-
-        if not MUSICDL_AVAILABLE:
-            emit({"type": "fatal", "error": "musicdl 依赖未安装"})
-            return
-        source = str(body.get("source") or "").strip().lower()
-        value = body.get("value")
-        if value is None:
-            value = body.get("text") if source == "txt" else body.get("url")
-        value = str(value or "").strip()
-        if not source or not value:
-            emit({"type": "fatal", "error": "source 与 value 均为必填"})
-            return
-        try:
-            parsed = playlist.parse_playlist(source, value)
-        except Exception as exc:  # noqa: BLE001
-            emit({"type": "fatal", "error": f"歌单解析失败：{type(exc).__name__}: {exc}"})
-            return
-        tracks = parsed.get("tracks") or []
-        if not tracks:
-            emit({"type": "fatal", "error": "歌单里没有歌曲"})
-            return
-        emit({"type": "playlist", "name": parsed.get("name"), "source": source,
-              "total": len(tracks), "tracks": tracks})
-
-        # 歌单来源限定的来源；其余来源作为兜底
-        avail = available_sources()
-        sources = _playlist_sources_for(source, avail)
-        if not sources:
-            emit({"type": "fatal", "error": "没有可用的音乐来源"})
-            return
-        official = source == "qq" or bool(body.get("qq_official"))
-        creds = load_credentials()
-        if official and not qq_official_active(creds):
-            official = False
-        emit({"type": "log", "text": f"歌单「{parsed.get('name')}」共 {len(tracks)} 首；"
-              f"来源 {', '.join(sources)}；QQ 官方解析：{'开' if official else '关'}"})
-
-        ok, failed, skipped = 0, 0, 0
-        t0 = time.time()
-        for idx, t in enumerate(tracks):
-            label = t.get("raw_title") or t.get("title") or f"第 {idx + 1} 首"
-            emit({"type": "track_start", "index": idx, "total": len(tracks), "track": t, "text": label})
-            if not (t.get("title") or "").strip():
-                emit({"type": "track_skipped", "index": idx, "error": "歌名为空，跳过"})
-                skipped += 1
-                continue
-            # 1) 搜索 + 匹配（单首预算内完成；官方解析无结果时用普通解析重试一次）
-            chosen_info = None
-            err = ""
-            deadline = time.time() + PLAYLIST_TRACK_TIMEOUT
-            try:
-                def search_once(use_official):
-                    res = _playlist_search_tracks([t], sources, use_official, emit=emit)
-                    return res[0] if res else None
-                info = search_once(official)
-                if info and not info.get("chosen") and official:
-                    emit({"type": "log", "text": f"「{label}」官方解析未命中，回退普通解析重试"})
-                    info = search_once(False)
-                chosen_info = info
-            except Exception as exc:  # noqa: BLE001
-                err = f"搜索异常：{type(exc).__name__}: {exc}"
-            if time.time() > deadline and chosen_info is None:
-                err = err or f"搜索超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）"
-            if not chosen_info or not chosen_info.get("chosen"):
-                msg = err or (chosen_info or {}).get("error") or "未匹配到目标歌曲"
-                emit({"type": "track_skipped", "index": idx, "error": msg})
-                skipped += 1
-                continue
-            chosen = chosen_info["chosen"]
-            song = chosen["song"]
-            emit({"type": "track_selected", "index": idx, "source": getattr(song, "source", ""),
-                  "song_name": getattr(song, "song_name", ""), "singers": getattr(song, "singers", ""),
-                  "ext": getattr(song, "ext", ""), "file_size": getattr(song, "file_size", ""),
-                  "text": f"命中：{getattr(song, 'song_name', '')} — {getattr(song, 'singers', '')} "
-                          f"[{getattr(song, 'source', '')} {getattr(song, 'ext', '')} {getattr(song, 'file_size', '')}]"})
-
-            # 2) 下载 + 既有后处理；官方解析下载失败时用普通解析重新搜索/下载回退
-            def run_download(use_official):
-                def on_step(msg):
-                    emit({"type": "log", "text": msg})
-                res = _playlist_download_one(chosen_info, official=use_official, progress=on_step)
-                if res.get("ok") or not use_official:
-                    return res
-                # 官方解析：候选下载失败，普通模式重搜一次再下载
-                emit({"type": "log", "text": f"「{label}」官方解析下载失败，回退普通解析"})
-                try:
-                    plain = _playlist_search_tracks([t], sources, False, emit=None)
-                    plain = plain[0] if plain else None
-                except Exception:  # noqa: BLE001
-                    plain = None
-                if not plain or not plain.get("chosen"):
-                    return res
-                return _playlist_download_one(plain, official=False, progress=on_step)
-
-            try:
-                result = run_download(official)
-            except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "saved": None, "error": f"任务异常：{type(exc).__name__}: {exc}"}
-            if result.get("ok") and result.get("saved"):
-                ok += 1
-                emit({"type": "track_done", "index": idx, "saved": result["saved"],
-                      "text": f"完成：{label}"})
-            else:
-                failed += 1
-                emit({"type": "track_error", "index": idx, "error": result.get("error") or "下载失败",
-                      "text": f"失败：{label} — {result.get('error') or '下载失败'}，已跳过"})
-
-        emit({"type": "finished", "ok": ok, "failed": failed, "skipped": skipped,
-              "total": len(tracks), "elapsed": round(time.time() - t0, 2),
-              "qq_official": official})
-
     def _download(self, body):
         if not MUSICDL_AVAILABLE:
             self._send_json(503, {"error": "musicdl 依赖未安装，无法下载：", "detail": MUSICDL_IMPORT_ERROR})
@@ -1832,9 +1655,13 @@ class Handler(BaseHTTPRequestHandler):
         if song is None:
             self._send_json(404, {"error": "结果已过期，请重新搜索后再下载"})
             return
+        client = None
         try:
-            client = get_client([song.source])
-            downloaded = client.download(song_infos=[song])
+            if getattr(song, "source", "") == "Soulseek":
+                downloaded = _soulseek_download(song)
+            else:
+                client = get_client([song.source])
+                downloaded = client.download(song_infos=[song])
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"下载异常：{type(exc).__name__}: {exc}"})
             return
@@ -1874,13 +1701,16 @@ class Handler(BaseHTTPRequestHandler):
         emit({"type": "progress", "pct": 5, "text": "准备"})
 
         log_fp = _open_log_tail()
+        is_soulseek = getattr(song, "source", "") == "Soulseek"
         try:
             emit({"type": "progress", "pct": 12, "text": "初始化客户端"})
-            try:
-                client = get_client([song.source])
-            except Exception as exc:  # noqa: BLE001
-                emit({"type": "fatal", "error": f"客户端初始化失败：{type(exc).__name__}: {exc}"})
-                return
+            client = None
+            if not is_soulseek:
+                try:
+                    client = get_client([song.source])
+                except Exception as exc:  # noqa: BLE001
+                    emit({"type": "fatal", "error": f"客户端初始化失败：{type(exc).__name__}: {exc}"})
+                    return
 
             expected = _parse_size_bytes(getattr(song, "file_size", ""))
             size_txt = f"{expected / 1048576:.1f} MB" if expected else "大小未知"
@@ -1890,7 +1720,18 @@ class Handler(BaseHTTPRequestHandler):
 
             def worker():
                 try:
-                    box["result"] = client.download(song_infos=[song])
+                    if is_soulseek:
+                        def cb(done, total, state):
+                            total = total or 0
+                            box["pct"] = (18 + int(min(done / total, 1.0) * 56)
+                                          if total else 45)
+                            box["text"] = (f"下载中 {done / 1048576:.1f} / "
+                                           f"{total / 1048576:.1f} MB" if total
+                                           else f"下载中 {done / 1048576:.1f} MB")
+                            box["state"] = state
+                        box["result"] = SOULSEEK.download(song, progress=cb)
+                    else:
+                        box["result"] = client.download(song_infos=[song])
                 except Exception as exc:  # noqa: BLE001
                     box["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -1900,13 +1741,17 @@ class Handler(BaseHTTPRequestHandler):
             while th.is_alive():
                 for line in _drain_log(log_fp):
                     emit({"type": "log", "text": line})
-                got = _watch_size(OUTPUT_DIR, started - 1)
-                if expected > 0:
-                    pct = 18 + int(min(got / expected, 1.0) * 56)          # 18% → 74%
-                    text = f"下载中 {got / 1048576:.1f} / {expected / 1048576:.1f} MB"
+                if is_soulseek:
+                    emit({"type": "progress", "pct": box.get("pct", 45),
+                          "text": box.get("text", "Soulseek 下载中")})
                 else:
-                    pct, text = 45, f"下载中 {got / 1048576:.1f} MB"
-                emit({"type": "progress", "pct": pct, "text": text})
+                    got = _watch_size(OUTPUT_DIR, started - 1)
+                    if expected > 0:
+                        pct = 18 + int(min(got / expected, 1.0) * 56)          # 18% → 74%
+                        text = f"下载中 {got / 1048576:.1f} / {expected / 1048576:.1f} MB"
+                    else:
+                        pct, text = 45, f"下载中 {got / 1048576:.1f} MB"
+                    emit({"type": "progress", "pct": pct, "text": text})
                 time.sleep(0.4)
             th.join()
             for line in _drain_log(log_fp):
@@ -1916,6 +1761,12 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"type": "fatal", "error": f"下载失败：{box['error']}"})
                 return
 
+            if is_soulseek:
+                song.save_path = box.get("result")
+                downloaded = [song]
+            else:
+                downloaded = box.get("result")
+
             emit({"type": "progress", "pct": 78, "text": "音频下载完成"})
             emit({"type": "progress", "pct": 82, "text": "刮削元数据…"})
 
@@ -1923,7 +1774,7 @@ class Handler(BaseHTTPRequestHandler):
             def on_step(msg):
                 emit({"type": "log", "text": msg})
 
-            saved = _finalize_download(song, box.get("result"), client, progress=on_step)
+            saved = _finalize_download(song, downloaded, client, progress=on_step)
 
             emit({"type": "progress", "pct": 94, "text": "写入标签…"})
             for line in _drain_log(log_fp):
@@ -1935,6 +1786,18 @@ class Handler(BaseHTTPRequestHandler):
                                   + "、".join(s["tags_written"])})
                 if s.get("cover_embedded"):
                     emit({"type": "log", "text": "封面：已嵌入音频文件"})
+                if s.get("quality"):
+                    q = s["quality"]
+                    labels = {"true_lossless": "真无损", "lossy_transcoded": "疑似有损转码",
+                              "lossy": "有损格式", "unknown": "无法判定"}
+                    parts = [labels.get(q.get("verdict"), "无法判定")]
+                    if q.get("sample_rate"):
+                        parts.append(f"{q.get('sample_rate')}Hz")
+                    if q.get("bits"):
+                        parts.append(f"{q.get('bits')}bit")
+                    emit({"type": "log",
+                          "text": "真伪检测：" + " / ".join(parts)
+                                  + (f"（{q.get('reason')}）" if q.get("reason") else "")})
                 if s.get("translated"):
                     emit({"type": "log",
                           "text": f"AI 翻译：已写入{ s.get('translated_lang') or ''}歌词"})

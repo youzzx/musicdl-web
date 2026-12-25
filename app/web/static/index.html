@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>MusicDL 2.1-beta</title>
+  <title>MusicDL</title>
   <link rel="icon" type="image/svg+xml" href="/static/avatar.svg" />
   <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png" />
   <link rel="apple-touch-icon" href="/static/avatar.png" />
@@ -78,17 +78,6 @@
 
     <!-- 分页 2：Cookie 设置 -->
     <div class="panel-page" id="pageCookie" hidden>
-      <section class="pgroup">
-        <h4 class="pgroup-title">QQ 音乐 · 官方解析</h4>
-        <label class="switch-row" for="qqOfficialEnabled">
-          <span>启用官方解析（需要 QQ 音乐会员 Cookie）</span>
-          <input type="checkbox" id="qqOfficialEnabled" class="switch" />
-        </label>
-        <textarea id="qqOfficialCookie" rows="2" spellcheck="false"
-                  placeholder="粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）"></textarea>
-        <p class="hint" id="qqOfficialHint"></p>
-      </section>
-
       <section class="pgroup">
         <h4 class="pgroup-title">夸克网盘</h4>
         <textarea id="quarkCookie" rows="2" spellcheck="false"
@@ -203,39 +192,6 @@
           </div>
         </div>
       </div>
-    </section>
-
-    <!-- 歌单解析与一键批量下载 -->
-    <section class="glass card playlist-card" id="playlistCard">
-      <details id="playlistDetails">
-        <summary class="playlist-summary">
-          <span class="playlist-title">歌单批量下载</span>
-          <span class="playlist-sub">QQ音乐 / 酷狗 / 网易云链接，或 TXT 歌单</span>
-        </summary>
-        <div class="playlist-body">
-          <div class="playlist-row">
-            <select id="playlistSource" aria-label="歌单来源">
-              <option value="qq">QQ音乐歌单</option>
-              <option value="kugou">酷狗音乐歌单</option>
-              <option value="netease">网易云音乐歌单</option>
-              <option value="txt">TXT 歌单</option>
-            </select>
-            <input type="text" id="playlistUrl" spellcheck="false"
-                   placeholder="粘贴歌单链接或歌单 ID" autocomplete="off" />
-            <label class="glass-btn playlist-file" for="playlistFile">导入 TXT<input type="file" id="playlistFile" accept=".txt,text/plain" hidden /></label>
-            <button class="primary small" id="playlistParse" type="button">解析歌单</button>
-          </div>
-          <textarea id="playlistText" rows="4" spellcheck="false" hidden
-                    placeholder="每行一首：歌名 - 歌手，例如&#10;晴天 - 周杰伦&#10;泡沫 (Live) - G.E.M. 邓紫棋"></textarea>
-          <div class="playlist-head" id="playlistHead" hidden>
-            <span id="playlistName"></span>
-            <span id="playlistCount"></span>
-            <button class="primary small" id="playlistDownload" type="button">一键下载全部</button>
-          </div>
-          <p class="hint" id="playlistHint"></p>
-          <ol class="playlist-tracks" id="playlistTracks"></ol>
-        </div>
-      </details>
     </section>
 
     <!-- 搜索过程（可收缩） -->
