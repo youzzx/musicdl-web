@@ -572,23 +572,53 @@ app.get('/api/stream', async (req, res) => {
   };
   if (req.headers.range) headers.Range = String(req.headers.range);
 
+  // Reuse resolved 302 target URL briefly to skip repeated discovery redirects on Range probes/seeks
+  const now = Date.now();
+  const cachedUrl =
+    song._resolvedStreamUrl && song._resolvedStreamExp > now
+      ? song._resolvedStreamUrl
+      : null;
+  const targetUrl = cachedUrl || song.download_url;
+
   const controller = new AbortController();
-  const connectTimer = setTimeout(() => controller.abort(), 15000);
+  const connectTimer = setTimeout(() => controller.abort(), 8000);
   try {
-    const upstream = await fetch(song.download_url, {
+    let upstream = await fetch(targetUrl, {
       headers,
       redirect: 'follow',
       signal: controller.signal,
     });
+    // If cached signed redirect URL expired/failed, retry once against the original source URL
+    if (cachedUrl && !upstream.ok && upstream.status !== 206 && targetUrl !== song.download_url) {
+      song._resolvedStreamUrl = null;
+      song._resolvedStreamExp = 0;
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      upstream = await fetch(song.download_url, {
+        headers,
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+    }
     clearTimeout(connectTimer);
     if (!upstream.ok && upstream.status !== 206) {
-      return res.status(502).json({ error: `音频流请求失败：HTTP ${upstream.status}` });
+      if (upstream.body) await upstream.body.cancel().catch(() => {});
+      const status = upstream.status === 403 || upstream.status === 404 ? upstream.status : 502;
+      const msg =
+        upstream.status === 403
+          ? '该音轨受版权或节点限制，暂不允许试听'
+          : `音频流请求失败：HTTP ${upstream.status}`;
+      return res.status(status).json({ error: msg });
     }
     const rawType = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     // Reject HTML error/redirect pages (e.g. Netease redirecting VIP/geo-blocked songs to /404)
     if (rawType.startsWith('text/html') || /\/404(?:[?#]|$)/.test(upstream.url || '')) {
       if (upstream.body) await upstream.body.cancel().catch(() => {});
       return res.status(404).json({ error: '该歌曲受版权或地区限制，暂无可播放试听流' });
+    }
+    // Cache successful redirect destination (e.g. Audius creator node) for 60s
+    if (upstream.url && upstream.url !== song.download_url && /^https?:\/\//i.test(upstream.url)) {
+      song._resolvedStreamUrl = upstream.url;
+      song._resolvedStreamExp = now + 60000;
     }
     const ext = String(song.ext || '').replace(/^\./, '').toLowerCase();
     let ctype = rawType;
@@ -601,14 +631,16 @@ app.get('/api/stream', async (req, res) => {
     res.status(upstream.status);
     res.setHeader('Content-Type', ctype);
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, max-age=300');
     for (const h of ['content-length', 'content-range']) {
       const val = upstream.headers.get(h);
       if (val) res.setHeader(h, val);
     }
     if (!upstream.body) return res.end();
     const stream = Readable.fromWeb(upstream.body);
-    req.on('close', () => stream.destroy());
+    res.on('close', () => {
+      if (!res.writableEnded) stream.destroy();
+    });
     stream.on('error', () => {
       if (!res.writableEnded) res.end();
     });
@@ -616,7 +648,8 @@ app.get('/api/stream', async (req, res) => {
   } catch (err) {
     clearTimeout(connectTimer);
     if (!res.headersSent) {
-      res.status(502).json({ error: `音频流代理失败：${err.message || err}` });
+      const msg = err.name === 'AbortError' ? '音频节点响应超时，请试听其他结果' : `音频流代理失败：${err.message || err}`;
+      res.status(502).json({ error: msg });
     }
   }
 });

@@ -1651,7 +1651,13 @@
     audioEl.src = `/api/stream?id=${encodeURIComponent(song.id)}`;
     try {
       await audioEl.play();
-    } catch {
+    } catch (err) {
+      // Ignore AbortError caused by quickly switching to another track
+      if (err && err.name === 'AbortError') return;
+      if (currentSong && currentSong.id === song.id && btn) {
+        btn.textContent = '试听';
+        btn.classList.remove('active');
+      }
       showToast('该结果暂时无法在线试听', 'warn');
     }
   }
@@ -1721,7 +1727,15 @@
       currentBtn.classList.remove('active');
     }
     syncPlayingRow();
-    showToast('音频加载失败，可能受版权或地区限制', 'warn');
+    showToast('音频加载失败，可能受版权或节点限制（iTunes 试听最快）', 'warn');
+  });
+  audioEl.addEventListener('waiting', () => {
+    if (currentBtn && !audioEl.paused) currentBtn.textContent = '缓冲中';
+  });
+  audioEl.addEventListener('playing', () => {
+    player.classList.add('playing');
+    if (currentBtn) { currentBtn.textContent = '暂停'; currentBtn.classList.add('active'); }
+    syncPlayingRow();
   });
   audioEl.addEventListener('play', () => {
     player.classList.add('playing');
