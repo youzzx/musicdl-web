@@ -1,0 +1,1661 @@
+(() => {
+  'use strict';
+
+  const SOURCE_ZH = {
+    QQMusicClient: 'QQ音乐',
+    KugouMusicClient: '酷狗音乐',
+    KuwoMusicClient: '酷我音乐',
+    NeteaseMusicClient: '网易云音乐',
+    MiguMusicClient: '咪咕音乐',
+    BodianMusicClient: '波点音乐',
+    ITunesMusicClient: 'iTunes',
+    DeezerMusicClient: 'Deezer',
+    AudiusMusicClient: 'Audius',
+    TIDALMusicClient: 'TIDAL',
+    QobuzMusicClient: 'Qobuz',
+    SpotifyMusicClient: 'Spotify',
+    AppleMusicClient: 'Apple Music',
+    FiveSongMusicClient: '5Song无损',
+    HeishanMusicClient: '黑山音乐',
+    KKWSMusicClient: '开开无损',
+    XiagebaMusicClient: '下歌吧',
+  };
+  const zh = (name) => SOURCE_ZH[name] || String(name || '').replace(/MusicClient$/, '');
+
+  const $ = (id) => document.getElementById(id);
+  const SETTINGS_KEY = 'musicdl.webui.settings';
+  const HISTORY_KEY = 'musicdl.webui.history';
+  const DEFAULT_SOURCES = [
+    'QQMusicClient',
+    'NeteaseMusicClient',
+    'KugouMusicClient',
+    'ITunesMusicClient',
+    'DeezerMusicClient',
+    'AudiusMusicClient',
+  ];
+  const LOSSLESS_EXTS = new Set(['FLAC', 'WAV', 'ALAC', 'APE', 'WV', 'TTA', 'DSF', 'DFF']);
+  const MAX_HISTORY = 10;
+
+  const MUSIC_SVG =
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+
+  const escapeHtml = (s) =>
+    String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+  const clockStr = () => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+
+  const sizeToBytes = (s) => {
+    const m = String(s || '').match(/([\d.]+)\s*(TB|GB|MB|KB|B)?/i);
+    if (!m) return -1;
+    const n = parseFloat(m[1]);
+    if (!Number.isFinite(n)) return -1;
+    const mul = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
+    return n * (mul[(m[2] || 'B').toUpperCase()] || 1);
+  };
+
+  /* ---------- Toast & Status ---------- */
+  const toastEl = $('toast');
+  let toastTimer = 0;
+  function showToast(text, kind = '') {
+    toastEl.textContent = text;
+    toastEl.className = 'toast' + (kind ? ' ' + kind : '');
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
+  }
+
+  const statusBar = $('statusBar');
+  const statusDot = $('statusDot');
+  const statusText = $('statusText');
+  function setStatus(text, kind = 'ok') {
+    statusText.textContent = text;
+    statusDot.className = 'status-dot' + (kind === 'warn' ? ' warn' : kind === 'err' ? ' err' : '');
+  }
+
+  /* ---------- View Routing (Search / Playlist / Downloads / Settings) ---------- */
+  const VIEWS = {
+    search: $('viewSearch'),
+    playlist: $('viewPlaylist'),
+    downloads: $('viewDownloads'),
+    settings: $('viewSettings'),
+  };
+  let activeView = 'search';
+
+  function switchView(name) {
+    if (!VIEWS[name]) name = 'search';
+    activeView = name;
+    Object.entries(VIEWS).forEach(([k, el]) => {
+      el.hidden = k !== name;
+    });
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      const on = btn.dataset.view === name;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', String(on));
+    });
+    $('openSettingsBtn').classList.toggle('active', name === 'settings');
+    if (name === 'settings') {
+      if (activeSettingsTab === 'cookie') loadCookies();
+      if (activeSettingsTab === 'ai') loadAiConfig();
+    }
+    if (name === 'downloads') renderDownloads();
+  }
+
+  document.querySelectorAll('[data-view]').forEach((el) => {
+    el.addEventListener('click', () => switchView(el.dataset.view));
+  });
+  document.querySelectorAll('[data-view-link]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      switchView(el.dataset.viewLink);
+    });
+  });
+
+  /* ---------- Settings State ---------- */
+  const bgLayer = $('bgLayer');
+  const bgUrl = $('bgUrl');
+  const bgClear = $('bgClear');
+  const bgApply = $('bgApply');
+  const bgReset = $('bgReset');
+  const bgHint = $('bgHint');
+  const blurRange = $('blurRange');
+  const blurVal = $('blurVal');
+  const brightRange = $('brightRange');
+  const brightVal = $('brightVal');
+  const glassRange = $('glassRange');
+  const glassVal = $('glassVal');
+
+  const settings = Object.assign(
+    { url: '', blur: 0, brightness: 100, opacity: 0.96, volume: 0.7, muted: false },
+    (() => { try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch { return {}; } })(),
+  );
+  settings.brightness = Math.max(20, Math.min(100, Number(settings.brightness) || 100));
+  settings.opacity = Math.max(0.4, Math.min(1, Number(settings.opacity) || 0.96));
+
+  function saveSettings() {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  }
+
+  function applyBackground(validate = false) {
+    const url = (settings.url || '').trim();
+    bgUrl.value = url;
+    bgClear.hidden = !url;
+    if (!url) {
+      bgLayer.style.backgroundImage = 'none';
+      bgHint.textContent = '';
+      bgHint.className = 'hint';
+      return;
+    }
+    bgLayer.style.backgroundImage = `url("${url}")`;
+    if (!validate) return;
+    bgHint.textContent = '正在加载图片…';
+    bgHint.className = 'hint';
+    const probe = new Image();
+    probe.referrerPolicy = 'no-referrer';
+    probe.onload = () => {
+      bgHint.textContent = `已加载 ${probe.naturalWidth} × ${probe.naturalHeight}`;
+      bgHint.className = 'hint ok';
+    };
+    probe.onerror = () => {
+      settings.url = '';
+      saveSettings();
+      bgLayer.style.backgroundImage = 'none';
+      bgHint.textContent = '图片加载失败，已恢复默认纯色背景';
+      bgHint.className = 'hint err';
+    };
+    probe.src = url;
+  }
+
+  function applyFilters() {
+    document.documentElement.style.setProperty('--bg-blur', `${settings.blur}px`);
+    document.documentElement.style.setProperty('--bg-brightness', `${settings.brightness}%`);
+    blurRange.value = settings.blur;
+    brightRange.value = settings.brightness;
+    blurVal.textContent = `${settings.blur}px`;
+    brightVal.textContent = `${settings.brightness}%`;
+  }
+
+  function applyOpacity() {
+    document.documentElement.style.setProperty('--surface-alpha', String(settings.opacity));
+    const pct = Math.round(settings.opacity * 100);
+    glassRange.value = pct;
+    glassVal.textContent = `${pct}%`;
+  }
+
+  bgUrl.addEventListener('input', () => { bgClear.hidden = !bgUrl.value.trim(); });
+  bgClear.addEventListener('click', () => {
+    bgUrl.value = '';
+    settings.url = '';
+    saveSettings();
+    applyBackground(false);
+    showToast('已清除背景图片');
+  });
+  bgApply.addEventListener('click', () => {
+    const v = bgUrl.value.trim();
+    if (v && !/^https?:\/\//i.test(v)) {
+      bgHint.textContent = '链接需以 http:// 或 https:// 开头';
+      bgHint.className = 'hint err';
+      return;
+    }
+    settings.url = v;
+    saveSettings();
+    applyBackground(Boolean(v));
+    showToast(v ? '背景已应用' : '已恢复默认背景', 'ok');
+  });
+  bgUrl.addEventListener('keydown', (e) => { if (e.key === 'Enter') bgApply.click(); });
+  blurRange.addEventListener('input', () => { settings.blur = Number(blurRange.value); applyFilters(); saveSettings(); });
+  brightRange.addEventListener('input', () => { settings.brightness = Number(brightRange.value); applyFilters(); saveSettings(); });
+  glassRange.addEventListener('input', () => { settings.opacity = Number(glassRange.value) / 100; applyOpacity(); saveSettings(); });
+  bgReset.addEventListener('click', () => {
+    settings.url = '';
+    settings.blur = 0;
+    settings.brightness = 100;
+    settings.opacity = 0.96;
+    saveSettings();
+    applyBackground(false);
+    applyFilters();
+    applyOpacity();
+    showToast('已恢复默认外观', 'ok');
+  });
+
+  /* ---------- Settings Sub-tabs ---------- */
+  const SETTINGS_TABS = [
+    { key: 'bg', btn: $('tabBg'), page: $('pageBg') },
+    { key: 'cookie', btn: $('tabCookie'), page: $('pageCookie') },
+    { key: 'ai', btn: $('tabAi'), page: $('pageAi') },
+  ];
+  let activeSettingsTab = 'bg';
+
+  function showSettingsTab(key) {
+    activeSettingsTab = key;
+    SETTINGS_TABS.forEach((t) => {
+      const on = t.key === key;
+      t.btn.classList.toggle('active', on);
+      t.btn.setAttribute('aria-selected', String(on));
+      t.page.hidden = !on;
+    });
+    if (key === 'cookie') loadCookies();
+    if (key === 'ai') loadAiConfig();
+  }
+  SETTINGS_TABS.forEach((t) => t.btn.addEventListener('click', () => showSettingsTab(t.key)));
+
+  /* ---------- Cookies ---------- */
+  const quarkCookie = $('quarkCookie');
+  const quarkHint = $('quarkHint');
+  const quarkTags = $('quarkTags');
+  const cookieSlots = $('cookieSlots');
+  const otherSlotsGroup = $('otherSlotsGroup');
+  const otherSlotsDivider = $('otherSlotsDivider');
+  const cookieHint = $('cookieHint');
+  const cookieSave = $('cookieSave');
+  const cookieClear = $('cookieClear');
+  const cookieConfirmBar = $('cookieConfirmBar');
+  const cookieClearCancel = $('cookieClearCancel');
+  const cookieClearConfirm = $('cookieClearConfirm');
+  const qqOfficialEnabled = $('qqOfficialEnabled');
+  const qqOfficialCookie = $('qqOfficialCookie');
+  const qqOfficialHint = $('qqOfficialHint');
+  let cookiesLoaded = false;
+
+  function renderCookies(d) {
+    quarkCookie.value = d.quark || '';
+    const oq = d.qq_official || {};
+    qqOfficialEnabled.checked = Boolean(oq.enabled);
+    qqOfficialCookie.value = oq.cookie || '';
+    qqOfficialHint.textContent = oq.enabled && !oq.cookie ? '已开启，未填写 Cookie 时将回退普通解析' : '';
+    const qNames = (d.quark_slots || []).map((s) => zh(s.name));
+    quarkTags.textContent = qNames.length ? `受影响来源：${qNames.join(' · ')}` : '';
+    quarkHint.textContent = '';
+
+    const slots = d.slots || [];
+    cookieSlots.innerHTML = '';
+    otherSlotsGroup.hidden = !slots.length;
+    otherSlotsDivider.hidden = !slots.length;
+    slots.forEach((s) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'cookie-slot';
+      const label = document.createElement('label');
+      label.className = 'field-label';
+      label.htmlFor = `ck_${s.name}`;
+      label.textContent = zh(s.name);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'input';
+      input.id = `ck_${s.name}`;
+      input.dataset.src = s.name;
+      input.value = s.value || '';
+      input.spellcheck = false;
+      input.placeholder = s.name === 'TIDALMusicClient'
+        ? '需包含 access_token / refresh_token / user_id 等会话字段'
+        : '粘贴 Cookie';
+      wrap.append(label, input);
+      cookieSlots.appendChild(wrap);
+    });
+    cookieHint.textContent = '';
+  }
+
+  async function loadCookies(force = false) {
+    if (cookiesLoaded && !force) return;
+    try {
+      const resp = await fetch('/api/cookies');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      renderCookies(await resp.json());
+      cookiesLoaded = true;
+    } catch (err) {
+      cookieHint.textContent = `读取失败：${err.message}`;
+      cookieHint.className = 'hint err';
+    }
+  }
+
+  async function saveCookies(payload, msg) {
+    cookieSave.disabled = true;
+    const oldText = cookieSave.textContent;
+    cookieSave.textContent = '保存中…';
+    try {
+      const resp = await fetch('/api/cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+      renderCookies(d);
+      cookiesLoaded = true;
+      cookieHint.textContent = `${msg}：可用来源 ${d.available} 个，仍需凭证 ${d.unavailable} 个`;
+      cookieHint.className = 'hint ok';
+      showToast(msg, 'ok');
+      await loadSources(true);
+    } catch (err) {
+      cookieHint.textContent = `保存失败：${err.message}`;
+      cookieHint.className = 'hint err';
+      showToast(`保存失败：${err.message}`, 'err');
+    } finally {
+      cookieSave.disabled = false;
+      cookieSave.textContent = oldText;
+    }
+  }
+
+  cookieSave.addEventListener('click', () => {
+    const sources = {};
+    cookieSlots.querySelectorAll('input[data-src]').forEach((i) => {
+      const v = i.value.trim();
+      if (v) sources[i.dataset.src] = v;
+    });
+    saveCookies(
+      {
+        quark: quarkCookie.value.trim(),
+        sources,
+        qq_official: {
+          enabled: qqOfficialEnabled.checked,
+          cookie: qqOfficialCookie.value.trim(),
+        },
+      },
+      '凭证已保存',
+    );
+  });
+
+  cookieClear.addEventListener('click', () => { cookieConfirmBar.hidden = false; });
+  cookieClearCancel.addEventListener('click', () => { cookieConfirmBar.hidden = true; });
+  cookieClearConfirm.addEventListener('click', () => {
+    cookieConfirmBar.hidden = true;
+    saveCookies({ quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } }, '凭证已清空');
+  });
+
+  /* ---------- AI Config ---------- */
+  const aiEnabled = $('aiEnabled');
+  const aiBaseUrl = $('aiBaseUrl');
+  const aiKey = $('aiKey');
+  const aiModel = $('aiModel');
+  const aiTarget = $('aiTarget');
+  const aiBilingual = $('aiBilingual');
+  const aiHint = $('aiHint');
+  const aiStatus = $('aiStatus');
+  const aiSave = $('aiSave');
+  const aiTest = $('aiTest');
+  let aiLoaded = false;
+
+  function renderAiConfig(d) {
+    const c = d.config || {};
+    aiEnabled.checked = Boolean(c.enabled);
+    aiBaseUrl.value = c.base_url || '';
+    aiModel.value = c.model || '';
+    aiKey.value = '';
+    aiKey.placeholder = c.api_key_set ? `已保存：${c.api_key}（留空保持不变）` : 'sk-…';
+    aiBilingual.checked = c.embed_bilingual !== false;
+    const langs = d.target_langs || [];
+    if (!aiTarget.options.length) {
+      langs.forEach((l) => {
+        const opt = document.createElement('option');
+        opt.value = l;
+        opt.textContent = l;
+        aiTarget.appendChild(opt);
+      });
+    }
+    aiTarget.value = c.target_lang || langs[0] || '中文';
+    aiHint.textContent = '';
+    aiStatus.textContent = '';
+    aiLoaded = true;
+  }
+
+  async function loadAiConfig() {
+    if (aiLoaded) return;
+    try {
+      const resp = await fetch('/api/ai');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      renderAiConfig(await resp.json());
+    } catch (err) {
+      aiHint.textContent = `读取失败：${err.message}`;
+      aiHint.className = 'hint err';
+    }
+  }
+
+  function collectAiConfig() {
+    const body = {
+      enabled: aiEnabled.checked,
+      base_url: aiBaseUrl.value.trim(),
+      model: aiModel.value.trim(),
+      target_lang: aiTarget.value,
+      translate_lyrics: true,
+      embed_bilingual: aiBilingual.checked,
+    };
+    const k = aiKey.value.trim();
+    if (k) body.api_key = k;
+    return body;
+  }
+
+  aiSave.addEventListener('click', async () => {
+    aiSave.disabled = true;
+    const oldText = aiSave.textContent;
+    aiSave.textContent = '保存中…';
+    try {
+      const resp = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(collectAiConfig()),
+      });
+      const d = await resp.json();
+      if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+      aiLoaded = false;
+      renderAiConfig(d);
+      aiStatus.textContent = aiEnabled.checked ? `已启用，目标语言：${aiTarget.value}` : '配置已保存（未启用）';
+      aiStatus.className = 'hint ok';
+      showToast('AI 配置已保存', 'ok');
+    } catch (err) {
+      aiHint.textContent = `保存失败：${err.message}`;
+      aiHint.className = 'hint err';
+    } finally {
+      aiSave.disabled = false;
+      aiSave.textContent = oldText;
+    }
+  });
+
+  aiTest.addEventListener('click', async () => {
+    aiTest.disabled = true;
+    const oldText = aiTest.textContent;
+    aiTest.textContent = '测试中…';
+    aiStatus.textContent = '正在请求接口…';
+    aiStatus.className = 'hint';
+    try {
+      const resp = await fetch('/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(collectAiConfig()),
+      });
+      const d = await resp.json();
+      if (d.ok) {
+        aiStatus.textContent = `连接正常：${d.message}`;
+        aiStatus.className = 'hint ok';
+        showToast('AI 连接测试通过', 'ok');
+      } else {
+        aiStatus.textContent = `连接失败：${d.message}`;
+        aiStatus.className = 'hint err';
+        showToast('AI 连接测试失败', 'err');
+      }
+    } catch (err) {
+      aiStatus.textContent = `测试失败：${err.message}`;
+      aiStatus.className = 'hint err';
+    } finally {
+      aiTest.disabled = false;
+      aiTest.textContent = oldText;
+    }
+  });
+
+  /* ---------- Sources Picker ---------- */
+  const sourcePicker = $('sourcePicker');
+  const sourceTrigger = $('sourceTrigger');
+  const sourcePopover = $('sourcePopover');
+  const sourceBadge = $('sourceBadge');
+  const sourceList = $('sourceList');
+  const sourcesFilter = $('sourcesFilter');
+  const sourcesAll = $('sourcesAll');
+  const sourcesNone = $('sourcesNone');
+  const sourcesCount = $('sourcesCount');
+  const selectedSourcesHint = $('selectedSourcesHint');
+
+  const ALL_SOURCES = [];
+  const UNAVAILABLE = {};
+  const selectedSources = new Set();
+  let filterText = '';
+  let sourceOpen = false;
+
+  const allNames = () => [...ALL_SOURCES, ...Object.keys(UNAVAILABLE)];
+  const filteredSources = () => {
+    const q = filterText.toLowerCase();
+    return q ? allNames().filter((n) => n.toLowerCase().includes(q) || zh(n).toLowerCase().includes(q)) : allNames();
+  };
+
+  function updateSourceSummary() {
+    sourceBadge.textContent = String(selectedSources.size);
+    sourcesCount.textContent = `${selectedSources.size} / ${allNames().length}`;
+    const names = [...selectedSources].map(zh);
+    selectedSourcesHint.textContent = names.length ? `已选来源：${names.join(' · ')}` : '未选择来源';
+  }
+
+  function toggleSource(open) {
+    sourceOpen = open;
+    sourcePopover.classList.toggle('open', open);
+    sourceTrigger.classList.toggle('open', open);
+    sourceTrigger.setAttribute('aria-expanded', String(open));
+    if (open) {
+      toggleHistory(false);
+      sourcesFilter.focus();
+    }
+  }
+  sourceTrigger.addEventListener('click', () => toggleSource(!sourceOpen));
+  document.addEventListener('click', (e) => {
+    if (sourceOpen && !sourcePicker.contains(e.target)) toggleSource(false);
+  });
+
+  function renderSources() {
+    const items = filteredSources();
+    sourceList.innerHTML = '';
+    if (!allNames().length) {
+      sourceList.innerHTML = '<div class="source-empty">无可用来源</div>';
+      return;
+    }
+    if (!items.length) {
+      sourceList.innerHTML = '<div class="source-empty">没有匹配的来源</div>';
+      return;
+    }
+    items.forEach((name) => {
+      const disabled = name in UNAVAILABLE;
+      const row = document.createElement('label');
+      row.className = 'source-item' + (disabled ? ' disabled' : '');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = selectedSources.has(name);
+      cb.disabled = disabled;
+      const span = document.createElement('span');
+      span.className = 'source-name';
+      span.textContent = zh(name);
+      row.append(cb, span);
+      if (disabled) {
+        const hint = document.createElement('span');
+        hint.className = 'source-hint';
+        hint.textContent = '需凭证';
+        row.appendChild(hint);
+        row.title = UNAVAILABLE[name];
+      }
+      cb.addEventListener('change', () => {
+        if (cb.checked) selectedSources.add(name);
+        else selectedSources.delete(name);
+        updateSourceSummary();
+      });
+      sourceList.appendChild(row);
+    });
+  }
+
+  sourcesFilter.addEventListener('input', () => { filterText = sourcesFilter.value.trim(); renderSources(); });
+  sourcesAll.addEventListener('click', () => {
+    filteredSources().forEach((n) => { if (!(n in UNAVAILABLE)) selectedSources.add(n); });
+    renderSources();
+    updateSourceSummary();
+  });
+  sourcesNone.addEventListener('click', () => {
+    filteredSources().forEach((n) => selectedSources.delete(n));
+    renderSources();
+    updateSourceSummary();
+  });
+
+  async function loadSources(keepSelection = false) {
+    try {
+      const resp = await fetch('/api/sources');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      ALL_SOURCES.length = 0;
+      ALL_SOURCES.push(...(data.sources || []));
+      Object.keys(UNAVAILABLE).forEach((k) => delete UNAVAILABLE[k]);
+      Object.assign(UNAVAILABLE, data.unavailable || {});
+      if (!keepSelection) {
+        DEFAULT_SOURCES.filter((s) => ALL_SOURCES.includes(s)).forEach((s) => selectedSources.add(s));
+      } else {
+        for (const s of [...selectedSources]) {
+          if (!ALL_SOURCES.includes(s)) selectedSources.delete(s);
+        }
+      }
+      renderSources();
+      updateSourceSummary();
+    } catch {
+      sourceList.innerHTML = '<div class="source-empty">来源加载失败</div>';
+      setStatus('后端未连接', 'err');
+    }
+  }
+
+  /* ---------- Search History ---------- */
+  const keyword = $('keyword');
+  const keywordClear = $('keywordClear');
+  const historyPop = $('historyPop');
+  const historyList = $('historyList');
+  const historyClear = $('historyClear');
+  let historyOpen = false;
+
+  const loadHistory = () => { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { return []; } };
+  const saveHistory = (h) => localStorage.setItem(HISTORY_KEY, JSON.stringify(h));
+  const addHistory = (kw) => {
+    kw = kw.trim();
+    if (!kw) return;
+    saveHistory([kw, ...loadHistory().filter((x) => x !== kw)].slice(0, MAX_HISTORY));
+  };
+
+  function toggleHistory(open) {
+    historyOpen = open;
+    historyPop.classList.toggle('open', open);
+    if (open && sourceOpen) toggleSource(false);
+  }
+
+  function renderHistory() {
+    const hist = loadHistory();
+    historyList.innerHTML = '';
+    if (!hist.length) {
+      historyList.innerHTML = '<div class="history-empty">暂无搜索记录</div>';
+      return;
+    }
+    hist.forEach((kw) => {
+      const li = document.createElement('li');
+      li.className = 'history-item';
+      const span = document.createElement('span');
+      span.className = 'kw';
+      span.textContent = kw;
+      const del = document.createElement('span');
+      del.className = 'del';
+      del.textContent = '×';
+      li.append(span, del);
+      li.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        keyword.value = kw;
+        keywordClear.hidden = false;
+        toggleHistory(false);
+        doSearch();
+      });
+      del.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        saveHistory(loadHistory().filter((x) => x !== kw));
+        renderHistory();
+      });
+      historyList.appendChild(li);
+    });
+  }
+
+  keyword.addEventListener('focus', () => { renderHistory(); toggleHistory(true); });
+  keyword.addEventListener('blur', () => setTimeout(() => toggleHistory(false), 140));
+  keyword.addEventListener('input', () => { keywordClear.hidden = !keyword.value; });
+  keywordClear.addEventListener('click', () => {
+    keyword.value = '';
+    keywordClear.hidden = true;
+    keyword.focus();
+  });
+  historyClear.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    saveHistory([]);
+    renderHistory();
+  });
+
+  document.querySelectorAll('[data-quick]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      keyword.value = btn.dataset.quick;
+      keywordClear.hidden = false;
+      doSearch();
+    });
+  });
+
+  /* ---------- Search & Streaming Console ---------- */
+  const searchBtn = $('searchBtn');
+  const consoleCard = $('consoleCard');
+  const consoleStatus = $('consoleStatus');
+  const consoleBar = $('consoleBar');
+  const consoleBody = $('consoleBody');
+  const consoleToggle = $('consoleToggle');
+  const resultsEl = $('results');
+  const batchBar = $('batchBar');
+  const batchAll = $('batchAll');
+  const batchInvert = $('batchInvert');
+  const batchClear = $('batchClear');
+  const batchCount = $('batchCount');
+  const batchDownload = $('batchDownload');
+
+  let searching = false;
+  let progTotal = 0;
+  let progDone = 0;
+  let currentResults = [];
+  const selectedIds = new Set();
+
+  consoleToggle.addEventListener('click', () => {
+    const open = consoleBody.hidden;
+    consoleBody.hidden = !open;
+    consoleToggle.textContent = open ? '收起日志' : '展开日志';
+    consoleToggle.setAttribute('aria-expanded', String(open));
+  });
+
+  function logLine(target, text, cls = '') {
+    const row = document.createElement('div');
+    row.className = 'log-line' + (cls ? ' ' + cls : '');
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = clockStr();
+    const msg = document.createElement('span');
+    msg.className = 'msg';
+    msg.textContent = text;
+    row.append(t, msg);
+    target.appendChild(row);
+    target.scrollTop = target.scrollHeight;
+  }
+
+  function setSearchProgress(done, total) {
+    progDone = done;
+    progTotal = total;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    consoleBar.style.width = `${pct}%`;
+    if (total > 0) consoleStatus.textContent = `${done} / ${total} 个来源`;
+  }
+
+  function updateBatchBar() {
+    const total = currentResults.length;
+    const n = selectedIds.size;
+    batchBar.hidden = total === 0;
+    batchCount.textContent = n ? `已选 ${n} / ${total} 项` : `共 ${total} 项`;
+    batchDownload.disabled = n === 0;
+    batchAll.checked = total > 0 && n === total;
+    batchAll.indeterminate = n > 0 && n < total;
+    batchClear.disabled = n === 0;
+    batchInvert.disabled = total === 0;
+    resultsEl.querySelectorAll('.result-row').forEach((row) => {
+      const box = row.querySelector('.pick');
+      if (!box) return;
+      const on = selectedIds.has(box.dataset.id);
+      box.checked = on;
+      row.classList.toggle('picked', on);
+    });
+  }
+
+  function renderResults(results, kw) {
+    if (!results.length) {
+      currentResults = [];
+      selectedIds.clear();
+      updateBatchBar();
+      resultsEl.innerHTML = `<div class="empty-state"><p class="empty-title">未找到 "${escapeHtml(kw)}" 相关结果</p><p class="empty-sub">尝试更换关键词或勾选更多音乐来源</p></div>`;
+      return;
+    }
+    const ordered = [...results].sort((a, b) => sizeToBytes(b.file_size) - sizeToBytes(a.file_size));
+    currentResults = ordered;
+    const validIds = new Set(ordered.map((r) => r.id));
+    for (const id of [...selectedIds]) {
+      if (!validIds.has(id)) selectedIds.delete(id);
+    }
+
+    resultsEl.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    ordered.forEach((r) => {
+      const row = document.createElement('div');
+      row.className = 'result-row' + (selectedIds.has(r.id) ? ' picked' : '');
+      row.dataset.id = r.id;
+
+      const artist = String(r.singers || '').trim();
+      const album = String(r.album || '').trim();
+      const duration = String(r.duration || '').trim();
+      const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
+      const size = String(r.file_size || '').trim();
+      const lossless = LOSSLESS_EXTS.has(ext);
+
+      const metaParts = [
+        `<span>${escapeHtml(zh(r.source))}</span>`,
+        album ? `<span>${escapeHtml(album)}</span>` : '',
+        duration ? `<span class="mono-num">${escapeHtml(duration)}</span>` : '',
+        ext ? `<span class="mono-num${lossless ? ' lossless' : ''}">${escapeHtml(ext)}</span>` : '',
+        size ? `<span class="mono-num">${escapeHtml(size)}</span>` : '',
+      ].filter(Boolean).join('<span aria-hidden="true">·</span>');
+
+      row.innerHTML = `
+        <input type="checkbox" class="pick" data-id="${escapeHtml(r.id)}" aria-label="选择 ${escapeHtml(r.song_name || '')}"${selectedIds.has(r.id) ? ' checked' : ''} />
+        <div class="result-art"></div>
+        <div class="result-main">
+          <div class="result-title-line">
+            <span class="result-name">${escapeHtml(r.song_name || '(未知)')}</span>
+            ${artist ? `<span class="result-artist">${escapeHtml(artist)}</span>` : ''}
+          </div>
+          <div class="result-meta">${metaParts}</div>
+        </div>
+        <div class="result-actions">
+          ${r.previewable ? '<button class="btn btn-outline btn-sm pv" type="button">试听</button>' : ''}
+          <button class="btn btn-outline btn-sm dl" type="button">下载</button>
+        </div>`;
+
+      const art = row.querySelector('.result-art');
+      if (r.cover_url) {
+        const img = document.createElement('img');
+        img.src = `/api/cover?id=${encodeURIComponent(r.id)}`;
+        img.alt = '';
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        img.addEventListener('error', () => { art.innerHTML = MUSIC_SVG; });
+        art.appendChild(img);
+      } else {
+        art.innerHTML = MUSIC_SVG;
+      }
+
+      const pick = row.querySelector('.pick');
+      pick.addEventListener('click', (e) => e.stopPropagation());
+      pick.addEventListener('change', () => {
+        if (pick.checked) selectedIds.add(r.id);
+        else selectedIds.delete(r.id);
+        updateBatchBar();
+      });
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('button, input')) return;
+        pick.checked = !pick.checked;
+        if (pick.checked) selectedIds.add(r.id);
+        else selectedIds.delete(r.id);
+        updateBatchBar();
+      });
+
+      const pv = row.querySelector('.pv');
+      if (pv) pv.addEventListener('click', () => preview(r, pv));
+      const dl = row.querySelector('.dl');
+      dl.addEventListener('click', () => downloadWithDuplicateCheck([r], dl));
+      frag.appendChild(row);
+    });
+    resultsEl.appendChild(frag);
+    updateBatchBar();
+  }
+
+  batchAll.addEventListener('change', () => {
+    if (batchAll.checked) currentResults.forEach((r) => selectedIds.add(r.id));
+    else selectedIds.clear();
+    updateBatchBar();
+  });
+  batchInvert.addEventListener('click', () => {
+    currentResults.forEach((r) => {
+      if (selectedIds.has(r.id)) selectedIds.delete(r.id);
+      else selectedIds.add(r.id);
+    });
+    updateBatchBar();
+  });
+  batchClear.addEventListener('click', () => {
+    selectedIds.clear();
+    updateBatchBar();
+  });
+  batchDownload.addEventListener('click', () => {
+    const picked = currentResults.filter((r) => selectedIds.has(r.id));
+    if (picked.length) downloadWithDuplicateCheck(picked);
+  });
+
+  async function readNdjsonStream(resp, onEvent) {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const raw = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!raw) continue;
+        let evt = null;
+        try { evt = JSON.parse(raw); } catch { continue; }
+        if (evt) onEvent(evt);
+      }
+    }
+  }
+
+  async function doSearch() {
+    const kw = keyword.value.trim();
+    if (!kw) { showToast('请输入搜索关键词', 'warn'); return; }
+    if (!selectedSources.size) { showToast('请至少选择一个音乐来源', 'warn'); return; }
+
+    addHistory(kw);
+    toggleHistory(false);
+    toggleSource(false);
+    searching = true;
+    searchBtn.disabled = true;
+    searchBtn.textContent = '搜索中…';
+    consoleCard.hidden = false;
+    consoleBody.innerHTML = '';
+    consoleBody.hidden = true;
+    consoleToggle.textContent = '展开日志';
+    consoleToggle.setAttribute('aria-expanded', 'false');
+    consoleBar.style.width = '0%';
+    consoleStatus.textContent = '准备中…';
+    progTotal = 0;
+    progDone = 0;
+    currentResults = [];
+    selectedIds.clear();
+    updateBatchBar();
+    resultsEl.innerHTML = '<div class="empty-state"><p class="empty-title">正在检索…</p><p class="empty-sub">各来源结果会实时显示</p></div>';
+    setStatus(`正在搜索「${kw}」…`);
+
+    const partial = [];
+    let final = null;
+    try {
+      const resp = await fetch('/api/search/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keyword: kw, sources: [...selectedSources] }),
+      });
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+      await readNdjsonStream(resp, (e) => {
+        switch (e.type) {
+          case 'phase':
+            logLine(consoleBody, e.text, 'head');
+            break;
+          case 'start':
+            logLine(consoleBody, `${zh(e.source)} 开始搜索`);
+            setSearchProgress(progDone, progTotal + 1);
+            break;
+          case 'done_source':
+            logLine(consoleBody, `${zh(e.source)} 返回 ${e.count} 条 (${e.elapsed}s)`, 'ok');
+            setSearchProgress(progDone + 1, progTotal);
+            if (Array.isArray(e.results) && e.results.length) {
+              partial.push(...e.results);
+              renderResults(partial, kw);
+            }
+            break;
+          case 'error_source':
+            logLine(consoleBody, `${zh(e.source)} 失败：${e.error}`, 'err');
+            setSearchProgress(progDone + 1, progTotal);
+            break;
+          case 'fatal':
+            throw new Error(e.error);
+          case 'finished':
+            final = e;
+            setSearchProgress(progTotal, progTotal);
+            logLine(consoleBody, `全部完成：${e.total} 条 · 用时 ${e.elapsed}s`, 'head');
+            break;
+        }
+      });
+
+      if (final) {
+        renderResults(final.results || [], kw);
+        const failCount = Object.keys(final.failed_sources || {}).length;
+        consoleStatus.textContent = `完成 · ${final.total} 条` + (failCount ? ` · ${failCount} 源失败` : '');
+        setStatus(`搜索完成：${final.total} 条结果`);
+      } else {
+        consoleStatus.textContent = '已结束';
+        renderResults(partial, kw);
+      }
+    } catch (err) {
+      logLine(consoleBody, `搜索异常：${err.message}`, 'err');
+      consoleStatus.textContent = '出错';
+      resultsEl.innerHTML = `<div class="empty-state"><p class="empty-title">搜索失败</p><p class="empty-sub">${escapeHtml(err.message)}</p></div>`;
+      setStatus(`搜索失败：${err.message}`, 'err');
+    } finally {
+      searching = false;
+      searchBtn.disabled = false;
+      searchBtn.textContent = '搜索';
+    }
+  }
+
+  searchBtn.addEventListener('click', doSearch);
+  keyword.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+
+  /* ---------- Downloads View & Queue ---------- */
+  const dlConsoleStatus = $('dlConsoleStatus');
+  const dlConsoleSub = $('dlConsoleSub');
+  const dlStatTotal = $('dlStatTotal');
+  const dlStatDone = $('dlStatDone');
+  const dlStatFail = $('dlStatFail');
+  const dlStatSkip = $('dlStatSkip');
+  const dlTaskCard = $('dlTaskCard');
+  const dlQueue = $('dlQueue');
+  const dlEmpty = $('dlEmpty');
+  const dlClearDone = $('dlClearDone');
+  const dlRawLog = $('dlRawLog');
+  const dlLogToggle = $('dlLogToggle');
+  const dlLogCount = $('dlLogCount');
+  const navDlCount = $('navDlCount');
+
+  const DL_STATUS_TEXT = {
+    queued: '排队中',
+    running: '下载中',
+    done: '已完成',
+    fail: '失败',
+    skipped: '已跳过',
+  };
+
+  let dlTasks = [];
+  let dlCurrentId = null;
+  let dlLogs = 0;
+
+  function dlLog(text, cls = '') {
+    logLine(dlRawLog, text, cls);
+    dlLogs += 1;
+    dlLogCount.textContent = `${dlLogs} 行`;
+  }
+
+  function resetDownloads() {
+    dlTasks = [];
+    dlCurrentId = null;
+    dlLogs = 0;
+    dlRawLog.innerHTML = '';
+    dlLogCount.textContent = '0 行';
+    renderDownloads();
+  }
+
+  dlLogToggle.addEventListener('click', () => {
+    const open = dlRawLog.hidden;
+    dlRawLog.hidden = !open;
+    dlLogToggle.textContent = open ? '隐藏日志' : '显示日志';
+    dlLogToggle.setAttribute('aria-expanded', String(open));
+  });
+
+  dlClearDone.addEventListener('click', resetDownloads);
+
+  function renderDownloads() {
+    const total = dlTasks.length;
+    const done = dlTasks.filter((t) => t.status === 'done').length;
+    const fail = dlTasks.filter((t) => t.status === 'fail').length;
+    const skip = dlTasks.filter((t) => t.status === 'skipped').length;
+    const running = dlTasks.find((t) => t.status === 'running');
+
+    dlStatTotal.textContent = String(total);
+    dlStatDone.textContent = String(done);
+    dlStatFail.textContent = String(fail);
+    dlStatSkip.textContent = String(skip);
+    dlClearDone.hidden = total === 0 || Boolean(running);
+    dlEmpty.hidden = total > 0;
+
+    if (!total) {
+      dlConsoleStatus.textContent = '就绪';
+      dlConsoleSub.textContent = '等待下载任务';
+      navDlCount.hidden = true;
+    } else if (running) {
+      const idx = dlTasks.indexOf(running) + 1;
+      dlConsoleStatus.textContent = `正在下载 ${idx} / ${total}`;
+      dlConsoleSub.textContent = `${running.title} · ${running.stage || '处理中'}`;
+      navDlCount.textContent = `${done + fail + skip}/${total}`;
+      navDlCount.hidden = false;
+    } else {
+      dlConsoleStatus.textContent = `已结束 ${done + fail + skip} / ${total}`;
+      dlConsoleSub.textContent = `完成 ${done} · 失败 ${fail} · 跳过 ${skip}`;
+      navDlCount.textContent = `${total}`;
+      navDlCount.hidden = false;
+    }
+
+    const active = dlTasks.find((t) => t.id === dlCurrentId) || running;
+    if (active) {
+      dlTaskCard.hidden = false;
+      dlTaskCard.innerHTML = `
+        <div class="active-task-head">
+          <span class="active-task-title">${escapeHtml(active.title)}</span>
+          <span class="mono-num muted">${Math.round(active.pct || 0)}%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, Math.min(100, active.pct || 0))}%"></div></div>
+        <div class="muted">${escapeHtml(active.error || active.stage || '')}</div>`;
+    } else {
+      dlTaskCard.hidden = true;
+      dlTaskCard.innerHTML = '';
+    }
+
+    dlQueue.innerHTML = '';
+    dlTasks.forEach((t, i) => {
+      const row = document.createElement('div');
+      row.className = 'queue-row' + (t.id === dlCurrentId ? ' active' : '');
+      row.dataset.status = t.status;
+      row.innerHTML = `
+        <span class="track-idx">${i + 1}</span>
+        <div class="queue-main">
+          <div class="queue-top">
+            <span class="queue-title">${escapeHtml(t.title)}</span>
+            <span class="queue-meta">${escapeHtml([t.artist, zh(t.source)].filter(Boolean).join(' · '))}</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${Math.max(0, Math.min(100, t.pct || 0))}%"></div></div>
+        </div>
+        <span class="queue-state">${escapeHtml(DL_STATUS_TEXT[t.status] || t.status)}</span>`;
+      if (t.error) row.title = t.error;
+      dlQueue.appendChild(row);
+    });
+  }
+
+  /* ---------- Duplicate Check Modal ---------- */
+  const dupMask = $('dupMask');
+  const dupList = $('dupList');
+  const dupHint = $('dupHint');
+  const dupClose = $('dupClose');
+  const dupCancel = $('dupCancel');
+  const dupConfirm = $('dupConfirm');
+  const dupAllKeep = $('dupAllKeep');
+  const dupAllSkip = $('dupAllSkip');
+  const dupState = { rows: [], resolve: null };
+
+  function openDupModal(rows) {
+    dupState.rows = rows;
+    dupHint.textContent = `共 ${rows.length} 首与曲库已有文件重复，默认跳过；如需重新下载请勾选对应条目。`;
+    dupList.innerHTML = rows.map((r, i) => `
+      <div class="dup-row" data-i="${i}">
+        <div class="dup-row-main">
+          <div class="dup-row-title">${escapeHtml(r.song.song_name || '')}<span class="dup-row-artist">${escapeHtml(r.song.singers || '')}</span></div>
+          <div class="dup-row-meta">已有：${escapeHtml(r.hits[0].filename)} · 命中：${escapeHtml((r.hits[0].conflicts || []).join(' / '))}</div>
+        </div>
+        <label class="dup-switch"><input type="checkbox" class="dup-keep" /><span>继续</span></label>
+      </div>`).join('');
+    dupList.querySelectorAll('.dup-row').forEach((row) => {
+      const box = row.querySelector('.dup-keep');
+      row.addEventListener('click', (e) => {
+        if (e.target === box || e.target.closest('.dup-switch')) return;
+        box.checked = !box.checked;
+      });
+    });
+    dupMask.hidden = false;
+  }
+
+  function closeDupModal(mode) {
+    dupMask.hidden = true;
+    const out = dupState.rows.map((r, i) => {
+      const row = dupList.querySelector(`.dup-row[data-i="${i}"]`);
+      return { song: r.song, keep: Boolean(row && row.querySelector('.dup-keep').checked) };
+    });
+    const cb = dupState.resolve;
+    dupState.resolve = null;
+    dupState.rows = [];
+    if (cb) cb(mode === 'cancel' ? null : out);
+  }
+
+  dupClose.addEventListener('click', () => closeDupModal('cancel'));
+  dupCancel.addEventListener('click', () => closeDupModal('cancel'));
+  dupConfirm.addEventListener('click', () => closeDupModal('ok'));
+  dupAllKeep.addEventListener('click', () => dupList.querySelectorAll('.dup-keep').forEach((b) => { b.checked = true; }));
+  dupAllSkip.addEventListener('click', () => dupList.querySelectorAll('.dup-keep').forEach((b) => { b.checked = false; }));
+  dupMask.addEventListener('click', (e) => { if (e.target === dupMask) closeDupModal('cancel'); });
+
+  async function resolveDuplicates(songs) {
+    const ids = songs.map((s) => s.id).filter(Boolean);
+    if (!ids.length) return { proceed: songs, skipped: 0 };
+    try {
+      const resp = await fetch('/api/check-duplicates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
+      if (!resp.ok) return { proceed: songs, skipped: 0 };
+      const data = await resp.json();
+      const map = new Map((data.items || []).map((x) => [x.id, x]));
+      const dups = songs
+        .filter((s) => map.get(s.id)?.duplicate)
+        .map((s) => ({ song: s, hits: map.get(s.id).hits }));
+      if (!dups.length) return { proceed: songs, skipped: 0 };
+      const choice = await new Promise((resolve) => {
+        openDupModal(dups);
+        dupState.resolve = resolve;
+      });
+      if (!choice) return { proceed: null, skipped: 0 };
+      const keep = new Set(choice.filter((c) => c.keep).map((c) => c.song.id));
+      const dupIds = new Set(dups.map((d) => d.song.id));
+      const proceed = songs.filter((s) => !dupIds.has(s.id) || keep.has(s.id));
+      return { proceed, skipped: songs.length - proceed.length };
+    } catch {
+      return { proceed: songs, skipped: 0 };
+    }
+  }
+
+  async function downloadOne(song, btn) {
+    const task = dlTasks.find((t) => t.id === song.id) || {
+      id: song.id,
+      title: song.song_name || '(未知)',
+      artist: song.singers || '',
+      source: song.source || '',
+      status: 'running',
+      pct: 0,
+      stage: '准备中',
+      error: '',
+    };
+    if (!dlTasks.includes(task)) dlTasks.push(task);
+    dlCurrentId = task.id;
+    task.status = 'running';
+    renderDownloads();
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '下载中…';
+    }
+    dlLog(`开始：${task.title}`, 'head');
+    try {
+      const resp = await fetch('/api/download/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: song.id, song }),
+      });
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+      let done = null;
+      await readNdjsonStream(resp, (e) => {
+        if (e.type === 'progress') {
+          task.pct = Number(e.pct) || 0;
+          task.stage = e.text || '';
+          if (btn) btn.textContent = `${Math.round(task.pct)}%`;
+          renderDownloads();
+        } else if (e.type === 'log') {
+          dlLog(e.text);
+        } else if (e.type === 'fatal') {
+          throw new Error(e.error || '下载失败');
+        } else if (e.type === 'finished') {
+          done = e;
+        }
+      });
+      const saved = done?.saved?.[0];
+      const fname = saved?.save_path ? String(saved.save_path).split(/[\\/]/).pop() : '';
+      task.status = 'done';
+      task.pct = 100;
+      task.stage = fname ? `已保存：${fname}` : '完成';
+      dlLog(fname ? `完成：${fname}` : '完成', 'ok');
+      showToast(fname ? `已下载：${fname}` : '下载完成', 'ok');
+      if (btn) btn.textContent = '已完成';
+      return true;
+    } catch (err) {
+      task.status = 'fail';
+      task.error = err.message || String(err);
+      dlLog(`失败：${task.title} — ${task.error}`, 'err');
+      showToast(`下载失败：${task.error}`, 'err');
+      if (btn) btn.textContent = '重试';
+      return false;
+    } finally {
+      if (btn) btn.disabled = false;
+      renderDownloads();
+    }
+  }
+
+  async function downloadWithDuplicateCheck(songs, btn) {
+    const { proceed, skipped } = await resolveDuplicates(songs);
+    if (!proceed) return;
+    if (!proceed.length) {
+      showToast('已跳过全部重复歌曲', 'warn');
+      return;
+    }
+    resetDownloads();
+    proceed.forEach((s) => {
+      dlTasks.push({
+        id: s.id,
+        title: s.song_name || '(未知)',
+        artist: s.singers || '',
+        source: s.source || '',
+        status: 'queued',
+        pct: 0,
+        stage: '排队中',
+        error: '',
+      });
+    });
+    if (skipped) dlLog(`已跳过重复项 ${skipped} 首`, 'warn');
+    renderDownloads();
+    showToast(`已加入 ${proceed.length} 首到下载队列`);
+    if (proceed.length > 1) switchView('downloads');
+    for (const s of proceed) {
+      const card = [...resultsEl.querySelectorAll('.result-row')].find((el) => el.dataset.id === s.id);
+      await downloadOne(s, btn || card?.querySelector('.dl') || null);
+    }
+  }
+
+  /* ---------- Playlist View ---------- */
+  const playlistSource = $('playlistSource');
+  const playlistUrl = $('playlistUrl');
+  const playlistText = $('playlistText');
+  const playlistFile = $('playlistFile');
+  const playlistParse = $('playlistParse');
+  const playlistHint = $('playlistHint');
+  const playlistHead = $('playlistHead');
+  const playlistName = $('playlistName');
+  const playlistCount = $('playlistCount');
+  const playlistDownload = $('playlistDownload');
+  const playlistTracks = $('playlistTracks');
+  const playlistEmpty = $('playlistEmpty');
+  let playlistParsed = null;
+  let playlistRunning = false;
+
+  const VER_ZH = {
+    live: 'Live', instrumental: '伴奏', remix: 'Remix', cover: '翻唱',
+    acoustic: '不插电', speed: '变速', demo: 'Demo', remaster: '重制',
+  };
+
+  function syncPlaylistMode() {
+    const isTxt = playlistSource.value === 'txt';
+    playlistText.hidden = !isTxt;
+    playlistUrl.hidden = isTxt;
+  }
+
+  document.querySelectorAll('#playlistSourceTabs .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#playlistSourceTabs .seg-btn').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      playlistSource.value = btn.dataset.source;
+      syncPlaylistMode();
+      playlistParsed = null;
+      playlistHead.hidden = true;
+      playlistTracks.innerHTML = '';
+      playlistEmpty.hidden = false;
+      playlistHint.textContent = '';
+    });
+  });
+
+  playlistFile.addEventListener('change', async () => {
+    const file = playlistFile.files?.[0];
+    if (!file) return;
+    playlistSource.value = 'txt';
+    document.querySelectorAll('#playlistSourceTabs .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.source === 'txt');
+    });
+    syncPlaylistMode();
+    playlistText.value = await file.text();
+    playlistHint.textContent = `已导入：${file.name}`;
+    playlistHint.className = 'hint ok';
+  });
+
+  playlistParse.addEventListener('click', async () => {
+    const source = playlistSource.value;
+    const value = source === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
+    if (!value) {
+      playlistHint.textContent = source === 'txt' ? '请粘贴或导入 TXT 歌单' : '请输入歌单链接或 ID';
+      playlistHint.className = 'hint err';
+      return;
+    }
+    playlistParse.disabled = true;
+    playlistParse.textContent = '解析中…';
+    playlistHint.textContent = '正在解析歌单…';
+    playlistHint.className = 'hint';
+    try {
+      const resp = await fetch('/api/playlist/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, value }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      playlistParsed = data;
+      const tracks = data.tracks || [];
+      playlistHead.hidden = !tracks.length;
+      playlistEmpty.hidden = Boolean(tracks.length);
+      playlistName.textContent = data.name || '歌单';
+      playlistCount.textContent = `${tracks.length} 首`;
+      playlistTracks.innerHTML = tracks.map((t, i) => `
+        <li class="track-item" data-index="${i}" data-state="pending">
+          <span class="track-idx">${i + 1}</span>
+          <div class="track-main">
+            <div class="track-title">${escapeHtml(t.title || '(未知)')}${t.version ? ` (${escapeHtml(VER_ZH[t.version] || t.version)})` : ''}</div>
+            <div class="track-artist">${escapeHtml((t.artists || []).join(' / ') || '未知歌手')}</div>
+          </div>
+          <span class="track-state">等待</span>
+        </li>`).join('');
+      playlistHint.textContent = `解析成功：共 ${tracks.length} 首`;
+      playlistHint.className = 'hint ok';
+    } catch (err) {
+      playlistParsed = null;
+      playlistHead.hidden = true;
+      playlistTracks.innerHTML = '';
+      playlistEmpty.hidden = false;
+      playlistHint.textContent = `解析失败：${err.message}`;
+      playlistHint.className = 'hint err';
+    } finally {
+      playlistParse.disabled = false;
+      playlistParse.textContent = '解析歌单';
+    }
+  });
+
+  function setTrackState(idx, state, text) {
+    const li = playlistTracks.querySelector(`li[data-index="${idx}"]`);
+    if (!li) return;
+    li.dataset.state = state;
+    li.querySelector('.track-state').textContent = text;
+  }
+
+  playlistDownload.addEventListener('click', async () => {
+    if (playlistRunning || !playlistParsed) return;
+    const source = playlistSource.value;
+    const value = source === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
+    if (!value) return;
+
+    playlistRunning = true;
+    playlistDownload.disabled = true;
+    playlistDownload.textContent = '下载中…';
+    resetDownloads();
+    const task = {
+      id: '__playlist__',
+      title: playlistParsed.name || '歌单',
+      artist: `${(playlistParsed.tracks || []).length} 首`,
+      source,
+      status: 'running',
+      pct: 0,
+      stage: '准备中',
+      error: '',
+    };
+    dlTasks.push(task);
+    dlCurrentId = task.id;
+    renderDownloads();
+
+    try {
+      const resp = await fetch('/api/playlist/download/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source, value }),
+      });
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+      let finished = null;
+      await readNdjsonStream(resp, (e) => {
+        switch (e.type) {
+          case 'log': dlLog(e.text); break;
+          case 'track_start':
+            setTrackState(e.index, 'searching', '搜索中');
+            task.pct = Math.round((100 * e.index) / (e.total || 1));
+            task.stage = `搜索 ${e.index + 1}/${e.total}`;
+            renderDownloads();
+            break;
+          case 'track_selected':
+            setTrackState(e.index, 'selected', `${e.ext || ''} ${e.file_size || ''}`.trim() || '下载中');
+            dlLog(e.text, 'ok');
+            break;
+          case 'track_done':
+            setTrackState(e.index, 'done', '已完成');
+            dlLog(e.text, 'ok');
+            break;
+          case 'track_skipped':
+            setTrackState(e.index, 'skipped', `跳过：${e.error || ''}`);
+            dlLog(`跳过：${e.error || ''}`, 'warn');
+            break;
+          case 'track_error':
+            setTrackState(e.index, 'fail', '失败');
+            dlLog(e.text, 'err');
+            break;
+          case 'fatal':
+            throw new Error(e.error);
+          case 'finished':
+            finished = e;
+            break;
+        }
+      });
+      if (finished) {
+        task.status = 'done';
+        task.pct = 100;
+        task.stage = `完成 ${finished.ok} · 失败 ${finished.failed} · 跳过 ${finished.skipped}`;
+        playlistHint.textContent = task.stage;
+        playlistHint.className = 'hint' + (finished.failed ? ' warn' : ' ok');
+        showToast(`歌单处理完成：成功 ${finished.ok} 首`, finished.failed ? 'warn' : 'ok');
+      }
+    } catch (err) {
+      task.status = 'fail';
+      task.error = err.message;
+      playlistHint.textContent = `批量下载失败：${err.message}`;
+      playlistHint.className = 'hint err';
+      showToast(err.message, 'err');
+    } finally {
+      playlistRunning = false;
+      playlistDownload.disabled = false;
+      playlistDownload.textContent = '一键下载全部';
+      renderDownloads();
+    }
+  });
+
+  /* ---------- Docked Audio Player ---------- */
+  const player = $('player');
+  const playerPlay = $('playerPlay');
+  const playerTitle = $('playerTitle');
+  const playerArtist = $('playerArtist');
+  const playerTrack = $('playerTrack');
+  const playerFill = $('playerFill');
+  const playerTime = $('playerTime');
+  const playerVolBtn = $('playerVolBtn');
+  const playerVol = $('playerVol');
+  const playerClose = $('playerClose');
+  const audioEl = $('audioEl');
+
+  let currentSong = null;
+  let currentBtn = null;
+  let lastNonZeroVolume = 0.7;
+
+  const fmtTime = (s) => {
+    if (!Number.isFinite(s) || s < 0) s = 0;
+    return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  };
+
+  function resetPreviewBtn() {
+    if (currentBtn) {
+      currentBtn.textContent = '试听';
+      currentBtn.classList.remove('active');
+      currentBtn = null;
+    }
+  }
+
+  function applyVolume() {
+    const v = Math.max(0, Math.min(1, Number(settings.volume) || 0));
+    settings.volume = v;
+    if (v > 0) lastNonZeroVolume = v;
+    const silent = settings.muted || v === 0;
+    audioEl.volume = v;
+    audioEl.muted = Boolean(settings.muted);
+    playerVol.value = String(silent ? 0 : Math.round(v * 100));
+    playerVolBtn.classList.toggle('muted', silent);
+    playerVolBtn.classList.toggle('low', !silent && v <= 0.45);
+    playerVolBtn.setAttribute('aria-pressed', String(silent));
+  }
+
+  async function preview(song, btn) {
+    if (currentSong && currentSong.id === song.id) {
+      if (audioEl.paused) await audioEl.play().catch(() => {});
+      else audioEl.pause();
+      return;
+    }
+    resetPreviewBtn();
+    currentSong = song;
+    currentBtn = btn;
+    if (btn) { btn.classList.add('active'); btn.textContent = '加载中'; }
+    playerTitle.textContent = song.song_name || '(未知)';
+    playerArtist.textContent = song.singers || '';
+    playerFill.style.width = '0%';
+    playerTime.textContent = '0:00 / 0:00';
+    player.hidden = false;
+    document.body.classList.add('has-player');
+    audioEl.src = `/api/stream?id=${encodeURIComponent(song.id)}`;
+    try {
+      await audioEl.play();
+    } catch {
+      showToast('该结果暂时无法在线试听', 'warn');
+    }
+  }
+
+  playerPlay.addEventListener('click', () => {
+    if (!audioEl.getAttribute('src')) return;
+    if (audioEl.paused) audioEl.play().catch(() => {});
+    else audioEl.pause();
+  });
+  playerClose.addEventListener('click', () => {
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    player.hidden = true;
+    player.classList.remove('playing');
+    document.body.classList.remove('has-player');
+    resetPreviewBtn();
+    currentSong = null;
+  });
+  playerVolBtn.addEventListener('click', () => {
+    if (settings.muted || settings.volume === 0) {
+      settings.muted = false;
+      settings.volume = lastNonZeroVolume || 0.7;
+    } else {
+      settings.muted = true;
+    }
+    applyVolume();
+    saveSettings();
+  });
+  playerVol.addEventListener('input', () => {
+    settings.volume = Number(playerVol.value) / 100;
+    if (settings.volume > 0) settings.muted = false;
+    applyVolume();
+    saveSettings();
+  });
+  let seeking = false;
+  function seekAt(clientX) {
+    if (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0) return;
+    const rect = playerTrack.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    audioEl.currentTime = ratio * audioEl.duration;
+    playerFill.style.width = `${ratio * 100}%`;
+    playerTime.textContent = `${fmtTime(audioEl.currentTime)} / ${fmtTime(audioEl.duration)}`;
+  }
+  playerTrack.addEventListener('pointerdown', (e) => {
+    if (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0) return;
+    seeking = true;
+    seekAt(e.clientX);
+    try { playerTrack.setPointerCapture(e.pointerId); } catch {}
+  });
+  playerTrack.addEventListener('pointermove', (e) => {
+    if (seeking) seekAt(e.clientX);
+  });
+  playerTrack.addEventListener('pointerup', (e) => {
+    if (!seeking) return;
+    seeking = false;
+    try { playerTrack.releasePointerCapture(e.pointerId); } catch {}
+  });
+  playerTrack.addEventListener('pointercancel', () => { seeking = false; });
+
+  audioEl.addEventListener('error', () => {
+    if (!audioEl.getAttribute('src')) return;
+    player.classList.remove('playing');
+    if (currentBtn) {
+      currentBtn.textContent = '试听';
+      currentBtn.classList.remove('active');
+    }
+    showToast('音频加载失败，可能受版权或防盗链限制', 'warn');
+  });
+  audioEl.addEventListener('play', () => {
+    player.classList.add('playing');
+    if (currentBtn) currentBtn.textContent = '暂停';
+  });
+  audioEl.addEventListener('pause', () => {
+    player.classList.remove('playing');
+    if (currentBtn) currentBtn.textContent = '试听';
+  });
+  audioEl.addEventListener('ended', () => {
+    player.classList.remove('playing');
+    playerFill.style.width = '0%';
+    if (currentBtn) currentBtn.textContent = '试听';
+  });
+  audioEl.addEventListener('timeupdate', () => {
+    if (seeking) return;
+    const d = audioEl.duration;
+    const t = audioEl.currentTime;
+    const pct = Number.isFinite(d) && d > 0 ? Math.min(100, (t / d) * 100) : 0;
+    playerFill.style.width = `${pct}%`;
+    playerTime.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
+  });
+
+  /* ---------- Health Check ---------- */
+  async function checkHealth() {
+    if (searching) return;
+    try {
+      const r = await fetch('/api/health');
+      if (!r.ok) throw new Error();
+      const d = await r.json();
+      setStatus(
+        d.ready ? `服务就绪 · ${ALL_SOURCES.length || d.sources || 0} 个可用来源` : '依赖未就绪',
+        d.ready ? 'ok' : 'warn',
+      );
+    } catch {
+      setStatus('后端未连接', 'err');
+    }
+  }
+  statusBar.addEventListener('click', checkHealth);
+
+  /* ---------- Escape Shortcut ---------- */
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!dupMask.hidden) closeDupModal('cancel');
+    toggleSource(false);
+    toggleHistory(false);
+  });
+
+  /* ---------- Init ---------- */
+  applyBackground(false);
+  applyFilters();
+  applyOpacity();
+  applyVolume();
+  syncPlaylistMode();
+  loadSources().then(checkHealth);
+  setInterval(checkHealth, 30000);
+
+  const hash = location.hash;
+  if (hash === '#playlist') switchView('playlist');
+  else if (hash === '#downloads') switchView('downloads');
+  else if (hash === '#bg' || hash === '#cookie' || hash === '#ai') {
+    switchView('settings');
+    showSettingsTab(hash.slice(1));
+  }
+})();
