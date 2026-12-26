@@ -18,7 +18,7 @@
   <aside class="glass panel" id="bgPanel" aria-hidden="true">
     <div class="panel-head">
       <h3>设置</h3>
-      <button class="close" id="bgClose" aria-label="关闭">✕</button>
+      <button class="close" id="bgClose" aria-label="关闭"><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
 
     <div class="panel-tabs" role="tablist">
@@ -37,7 +37,7 @@
         <div class="url-row">
           <div class="input-wrap">
             <input type="text" id="bgUrl" placeholder="https://example.com/image.jpg" spellcheck="false" />
-            <button class="input-clear" id="bgClear" type="button" aria-label="清空" hidden>✕</button>
+            <button class="input-clear" id="bgClear" type="button" aria-label="清空" hidden><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
           </div>
           <button class="primary small" id="bgApply">应用</button>
         </div>
@@ -80,9 +80,14 @@
     <div class="panel-page" id="pageCookie" hidden>
       <section class="pgroup">
         <h4 class="pgroup-title">QQ 音乐 · 官方解析</h4>
+        <!-- 开关：From Uiverse.io by mobinkakei - https://uiverse.io/mobinkakei/great-skunk-8
+             MIT License, Copyright (c) mobinkakei (Mobeen) -->
         <label class="switch-row" for="qqOfficialEnabled">
           <span>启用官方解析（需要 QQ 音乐会员 Cookie）</span>
-          <input type="checkbox" id="qqOfficialEnabled" class="switch" />
+          <span class="u-switch">
+            <input class="u-switch-state" type="checkbox" id="qqOfficialEnabled" />
+            <span class="u-switch-indicator" aria-hidden="true"></span>
+          </span>
         </label>
         <textarea id="qqOfficialCookie" rows="2" spellcheck="false"
                   placeholder="粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）"></textarea>
@@ -116,7 +121,10 @@
       <section class="pgroup">
         <label class="switch-row" for="aiEnabled">
           <span>启用 AI 翻译</span>
-          <input type="checkbox" id="aiEnabled" class="switch" />
+          <span class="u-switch">
+            <input class="u-switch-state" type="checkbox" id="aiEnabled" />
+            <span class="u-switch-indicator" aria-hidden="true"></span>
+          </span>
         </label>
         <div class="ai-field">
           <label for="aiBaseUrl">API 地址</label>
@@ -138,7 +146,10 @@
         </div>
         <label class="switch-row" for="aiBilingual">
           <span>写入双语歌词（原文 + 译文）</span>
-          <input type="checkbox" id="aiBilingual" class="switch" checked />
+          <span class="u-switch">
+            <input class="u-switch-state" type="checkbox" id="aiBilingual" checked />
+            <span class="u-switch-indicator" aria-hidden="true"></span>
+          </span>
         </label>
         <p class="hint" id="aiStatus"></p>
       </section>
@@ -163,7 +174,7 @@
       <div class="search-row">
         <div class="search-input-wrap">
           <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+               stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
           </svg>
           <input type="text" id="keyword" placeholder="搜索歌曲、歌手、专辑" autocomplete="off" />
@@ -182,13 +193,13 @@
       <div class="source-picker">
         <button class="source-trigger" id="sourceTrigger" type="button" aria-haspopup="true" aria-expanded="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+               stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polygon points="12 2 2 7 12 12 22 7 12 2" /><polyline points="2 17 12 22 22 17" /><polyline points="2 12 12 17 22 12" />
           </svg>
           <span class="source-trigger-label">来源</span>
           <span class="source-badge" id="sourceBadge">4</span>
           <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-               stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+               stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="6 9 12 15 18 9" />
           </svg>
         </button>
@@ -242,13 +253,13 @@
     <section class="glass card console-card" id="consoleCard" hidden>
       <div class="console-head" id="consoleHead" role="button" tabindex="0" aria-label="展开或收起搜索过程">
         <svg class="console-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
         </svg>
         <span class="console-title">搜索过程</span>
         <span class="console-status" id="consoleStatus">准备中…</span>
         <svg class="chevron console-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none"
-             stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="6 9 12 15 18 9" />
         </svg>
       </div>
@@ -281,11 +292,11 @@
       <button class="dock-circle glass" id="dlConsoleHead" type="button"
               aria-label="展开或收起下载详情" aria-expanded="false">
         <svg class="dl-idle" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3v12" /><polyline points="7 10 12 15 17 10" /><path d="M4 19h16" />
         </svg>
         <svg class="dl-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="9 6 15 12 9 18" />
         </svg>
       </button>
@@ -313,13 +324,13 @@
       <button class="dock-circle glass" id="playerToggle" type="button"
               aria-label="展开或收起播放控制" aria-expanded="false">
         <svg class="player-idle" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M9 18V5l12-2v13" />
           <circle cx="6" cy="18" r="3" />
           <circle cx="18" cy="16" r="3" />
         </svg>
         <svg class="player-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-             stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+             stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="9 6 15 12 9 18" />
         </svg>
       </button>
@@ -345,20 +356,20 @@
           <button class="panel-vol-btn" id="playerVolBtn" type="button"
                   aria-label="静音" aria-pressed="false" title="静音">
             <svg class="vol-ico vol-high" width="15" height="15" viewBox="0 0 24 24" fill="none"
-                 stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+                 stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"
                  aria-hidden="true">
               <path d="M11 5 6 9H3v6h3l5 4z" />
               <path d="M15.4 8.6a5 5 0 0 1 0 6.8" />
               <path d="M18.3 5.7a9 9 0 0 1 0 12.6" />
             </svg>
             <svg class="vol-ico vol-low" width="15" height="15" viewBox="0 0 24 24" fill="none"
-                 stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+                 stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"
                  aria-hidden="true">
               <path d="M11 5 6 9H3v6h3l5 4z" />
               <path d="M15.4 8.6a5 5 0 0 1 0 6.8" />
             </svg>
             <svg class="vol-ico vol-mute" width="15" height="15" viewBox="0 0 24 24" fill="none"
-                 stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"
+                 stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"
                  aria-hidden="true">
               <path d="M11 5 6 9H3v6h3l5 4z" />
               <path d="m15.5 9.5 5 5" />
@@ -368,7 +379,7 @@
           <input class="panel-vol-range" id="playerVol" type="range" min="0" max="100" step="1"
                  value="70" aria-label="音量" />
         </div>
-        <button class="panel-close" id="playerClose" type="button" aria-label="关闭播放器">✕</button>
+        <button class="panel-close" id="playerClose" type="button" aria-label="关闭播放器"><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
     </div>
 
@@ -382,7 +393,7 @@
     <div class="glass modal dup-modal" role="dialog" aria-modal="true" aria-labelledby="dupTitle">
       <div class="dup-head">
         <h3 id="dupTitle">发现重复文件</h3>
-        <button class="close" id="dupClose" type="button" aria-label="关闭">✕</button>
+        <button class="close" id="dupClose" type="button" aria-label="关闭"><svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <p class="dup-hint" id="dupHint"></p>
       <div class="dup-tools">
@@ -402,7 +413,7 @@
   <!-- 右下角齿轮 -->
   <button class="glass gear" id="bgToggle" type="button" aria-label="背景设置" title="背景设置">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-         stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+         stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <circle cx="12" cy="12" r="3.1" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
     </svg>

@@ -150,7 +150,13 @@
   const playerVol = $('playerVol');
   const audioEl = $('audioEl');
 
-  const DEFAULT_BG = 'linear-gradient(165deg, #d9e6f9 0%, #edf2fb 42%, #f6e8ef 100%)';
+  /* 默认背景：浅三色渐变 + 三团静态柔光（与 style.css 的 .bg-layer 保持一致） */
+  const DEFAULT_BG = [
+    'radial-gradient(42% 38% at 16% 22%, rgba(120, 170, 255, 0.55) 0%, transparent 70%)',
+    'radial-gradient(38% 34% at 82% 78%, rgba(255, 150, 200, 0.50) 0%, transparent 70%)',
+    'radial-gradient(36% 30% at 70% 18%, rgba(120, 220, 220, 0.36) 0%, transparent 70%)',
+    'linear-gradient(165deg, #d5e3f8 0%, #edf2fb 44%, #f6e8f0 100%)',
+  ].join(', ');
   const SETTINGS_KEY = 'musicdl.webui.settings';
   const HISTORY_KEY = 'musicdl.webui.history';
   // 默认勾选的来源（自动过滤掉不可用的）
@@ -594,6 +600,7 @@
       });
     }
     aiTarget.value = c.target_lang || (langs[0] || '中文');
+    syncSelectUi(aiTarget);
     aiStatus.textContent = '';
     aiLoaded = true;
   }
@@ -779,8 +786,6 @@
   }
   function removeHistory(kw) { saveHistory(loadHistory().filter((x) => x !== kw)); }
 
-  const CLOCK_SVG = '<svg class="clock" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
-
   function renderHistory() {
     const hist = loadHistory();
     historyList.innerHTML = '';
@@ -789,7 +794,7 @@
     hist.forEach((kw) => {
       const li = document.createElement('li');
       li.className = 'history-item';
-      li.innerHTML = CLOCK_SVG + '<span class="kw"></span><span class="del">✕</span>';
+      li.innerHTML = '<svg class="clock" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>' + '<span class="kw"></span><span class="del">' + ICONS.close + '</span>';
       li.querySelector('.kw').textContent = kw;
       li.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -822,6 +827,27 @@
     renderHistory();
   });
 
+
+  /* 统一线性图标（内联 SVG，24 网格，1.75 描边，不依赖外网图标库） */
+  const ICONS = {
+    search: '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+    alert: '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><circle cx="12" cy="17" r="0.6"/></svg>',
+    close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    check: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    x: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    warn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4"/><circle cx="12" cy="17" r="0.6"/></svg>',
+    play: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>',
+    arrow: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>',
+  };
+
+  function iconSpan(name) {
+    const el = document.createElement('span');
+    el.className = 'log-ico' + (name ? '' : ' empty');
+    el.setAttribute('aria-hidden', 'true');
+    if (name && ICONS[name]) el.innerHTML = ICONS[name];
+    return el;
+  }
+
   /* ---------- 搜索 ---------- */
   /* ---------- 搜索过程控制台（可收缩） ---------- */
   function setConsoleCollapsed(v) { consoleCard.classList.toggle('collapsed', v); }
@@ -838,13 +864,15 @@
     return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
 
-  function logLine(text, cls) {
+  function logLine(text, cls, icon) {
     const row = document.createElement('div');
     row.className = 'log-line' + (cls ? ' ' + cls : '');
+    row.append(iconSpan(icon));
     const t = document.createElement('span');
     t.className = 't';
     t.textContent = clockStr();
     const s = document.createElement('span');
+    s.className = 'msg';
     s.textContent = text;
     row.append(t, s);
     consoleBody.appendChild(row);
@@ -1101,13 +1129,15 @@
   }
 
   /* 原始日志：逐行 append，自动滚到底。默认展开（不点「日志」也看得到过程） */
-  function dlLog(text, cls) {
+  function dlLog(text, cls, icon) {
     const row = document.createElement('div');
     row.className = 'log-line' + (cls ? ' ' + cls : '');
+    row.append(iconSpan(icon));
     const t = document.createElement('span');
     t.className = 't';
     t.textContent = clockStr();
     const s = document.createElement('span');
+    s.className = 'msg';
     s.textContent = text;
     row.append(t, s);
     dlRawLog.appendChild(row);
@@ -1268,11 +1298,11 @@
         case 'phase':        logLine(e.text, 'head'); break;
         case 'log':          logLine(e.text, 'dim'); break;
         case 'start':
-          logLine(`→ ${zh(e.source)} 开始搜索`);
+          logLine(`${zh(e.source)} 开始搜索`, '', 'arrow');
           setProgress(progDone, progTotal + 1);
           break;
         case 'done_source':
-          logLine(`✓ ${zh(e.source)} 完成：${e.count} 条 (${e.elapsed}s)`, 'ok');
+          logLine(`${zh(e.source)} 完成：${e.count} 条 (${e.elapsed}s)`, 'ok', 'check');
           setProgress(progDone + 1, progTotal);
           if (Array.isArray(e.results) && e.results.length) {
             partialResults.push(...e.results);
@@ -1281,7 +1311,7 @@
           }
           break;
         case 'error_source':
-          logLine(`✗ ${zh(e.source)} 失败：${e.error} (${e.elapsed}s)`, 'err');
+          logLine(`${zh(e.source)} 失败：${e.error} (${e.elapsed}s)`, 'err', 'x');
           setProgress(progDone + 1, progTotal);
           break;
         case 'fatal':        throw new Error(e.error);
@@ -1329,9 +1359,9 @@
         setStatus('搜索结束但未收到结果', 'warn');
       }
     } catch (err) {
-      logLine('异常：' + err.message, 'err');
+      logLine('异常：' + err.message, 'err', 'x');
       consoleStatus.textContent = '出错';
-      resultsEl.innerHTML = `<div class="glass card empty"><div class="big">⚠️</div>${escapeHtml(err.message)}</div>`;
+      resultsEl.innerHTML = `<div class="glass card empty"><div class="big">${ICONS.alert}</div>${escapeHtml(err.message)}</div>`;
       setStatus('搜索失败：' + err.message, 'err');
     } finally {
       consoleCard.classList.remove('running');   // 结束即停流光
@@ -1564,7 +1594,7 @@
   });
 
   /* ---------- 结果渲染（紧凑） ---------- */
-  const MUSIC_SVG = '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+  const MUSIC_SVG = '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
   const LOSSLESS_EXTS = new Set(['FLAC', 'WAV', 'ALAC', 'APE', 'WV', 'TTA', 'DSF', 'DFF']);
 
   /* 把后端返回的 "113.33 MB" 这类字符串换算成字节数，用于排序 */
@@ -1583,7 +1613,7 @@
       resultMap.clear();
       selectedIds.clear();
       updateBatchBar();
-      resultsEl.innerHTML = `<div class="glass card empty"><div class="big">🔍</div>没有找到 "${escapeHtml(kw)}" 相关结果</div>`;
+      resultsEl.innerHTML = `<div class="glass card empty"><div class="big">${ICONS.search}</div>没有找到 "${escapeHtml(kw)}" 相关结果</div>`;
       return;
     }
     /* 按文件大小从大到小排序（拿不到大小的排到最后） */
@@ -1697,7 +1727,7 @@
     }
     dlCurrentId = id;
     dlSetStatus(id, 'running', { stage: '准备中' });
-    dlLog(`▼ ${title}${artist ? ' — ' + artist : ''}`, 'head');
+    dlLog(`${title}${artist ? ' — ' + artist : ''}`, 'head', 'play');
 
     if (btn) {
       btn.classList.add('downloading');
@@ -1764,7 +1794,7 @@
       dlSetPct(100);
       dlSetStage(100, saved && saved.lyrics_embedded ? '完成（歌词已内置）' : '完成');
       dlSetStatus(id, 'done', { pct: 100, fname, stage: '完成' });
-      dlLog(fname ? `✓ 完成：${fname}` : '✓ 完成', 'ok');
+      dlLog(fname ? `完成：${fname}` : '完成', 'ok', 'check');
       setStatus(fname ? `下载完成：${fname}` : '下载完成', 'ok');
       if (btn) {
         setTimeout(() => {                            // 让圆环停留一下再复原
@@ -1778,7 +1808,7 @@
     } catch (err) {
       const msg = String((err && err.message) || err);
       dlSetStatus(id, 'fail', { error: msg });
-      dlLog('✗ ' + msg, 'err');
+      dlLog(msg, 'err', 'x');
       setStatus('下载失败：' + msg, 'err');
       if (btn) {
         btn.classList.remove('downloading');
@@ -1813,7 +1843,7 @@
       /* 任何意外都别静默：写进状态栏与下载面板，避免「点了没反应」 */
       const msg = String((err && err.message) || err);
       setStatus('下载启动失败：' + msg, 'err');
-      dlLog('✗ 下载启动失败：' + msg, 'err');
+      dlLog('下载启动失败：' + msg, 'err', 'x');
       return { ok: false, saved: null, error: msg, skipped: 0 };
     }
   }
@@ -1889,8 +1919,9 @@
       li.dataset.index = String(i);
       li.dataset.state = 'pending';
       const artists = (t.artists || []).join(' / ') || '未知歌手';
-      const ver = t.version ? ` [${t.version}]` : '';
-      li.innerHTML = `<span class="pt-title">${escapeHtml(t.title || '(未知)')}${escapeHtml(ver)}</span>` +
+      const VER_ZH = { live: 'Live', instrumental: '伴奏', remix: 'Remix', cover: '翻唱', acoustic: '不插电', speed: '变速', demo: 'Demo', remaster: '重制' };
+      const ver = t.version ? ` <span class="pt-ver">${escapeHtml(VER_ZH[t.version] || t.version)}</span>` : '';
+      li.innerHTML = `<span class="pt-title">${escapeHtml(t.title || '(未知)')}${ver}</span>` +
         `<span class="pt-artist">${escapeHtml(artists)}</span>` +
         `<span class="pt-state">等待</span>`;
       playlistTracks.appendChild(li);
@@ -1916,6 +1947,7 @@
     const f = playlistFile.files && playlistFile.files[0];
     if (!f) return;
     playlistSource.value = 'txt';
+    syncSelectUi(playlistSource);
     syncPlaylistMode();
     try {
       playlistText.value = await f.text();
@@ -2002,30 +2034,30 @@
           break;
         case 'log': dlLog(e.text, 'dim'); break;
         case 'track_start':
-          dlLog(`▶ ${e.index + 1}/${e.total} ${e.text}`, 'head');
+          dlLog(`${e.index + 1}/${e.total} ${e.text}`, 'head', 'play');
           setPlaylistTask('running', Math.round(100 * e.index / (e.total || 1)), `搜索 ${e.index + 1}/${e.total}`);
           onTrack(e.index, 'searching', '搜索中');
           break;
         case 'track_selected':
-          dlLog(`  ✓ 命中：${e.text}`, 'ok');
+          dlLog(`命中：${e.text}`, 'ok', 'check');
           onTrack(e.index, 'selected', `${e.ext || ''} ${e.file_size || ''}`.trim() || '已命中');
           setPlaylistTask('running', Math.round(100 * (e.index + 0.5) / (e.total || 1)), `下载 ${e.index + 1}/${e.total}`);
           break;
         case 'track_done':
           doneN += 1;
-          dlLog(`✓ ${e.index + 1}/${e.total} ${e.text}`, 'ok');
+          dlLog(`${e.index + 1}/${e.total} ${e.text}`, 'ok', 'check');
           onTrack(e.index, 'done', '完成');
           playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
           break;
         case 'track_skipped':
           skipN += 1;
-          dlLog(`⚠ 跳过 ${e.index + 1}：${e.error}`, 'warn');
+          dlLog(`跳过 ${e.index + 1}：${e.error}`, 'warn', 'warn');
           onTrack(e.index, 'skipped', '跳过：' + e.error);
           playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
           break;
         case 'track_error':
           failN += 1;
-          dlLog(`✗ ${e.index + 1}/${e.total} ${e.text}`, 'err');
+          dlLog(`${e.index + 1}/${e.total} ${e.text}`, 'err', 'x');
           onTrack(e.index, 'fail', '失败：' + (e.error || ''));
           playlistCount.textContent = ` · ${doneN + failN + skipN} / ${e.total}`;
           break;
@@ -2069,7 +2101,7 @@
       }
     } catch (err) {
       setPlaylistTask('fail', 100, '失败', String((err && err.message) || err));
-      dlLog('✗ 歌单任务异常：' + ((err && err.message) || err), 'err');
+      dlLog('歌单任务异常：' + ((err && err.message) || err), 'err', 'x');
       playlistHint.textContent = '批量下载异常：' + ((err && err.message) || err);
       playlistHint.className = 'hint err';
       setStatus('歌单下载失败：' + ((err && err.message) || err), 'err');
@@ -2081,7 +2113,147 @@
     }
   });
 
+  /* ---------- 统一下拉：把原生 select 换成与「来源 / 历史」同风格的玻璃下拉 ----------
+     原生 select 仍留在 DOM 里（hidden），选项、默认值与 change 事件都以它为准。 */
+  const SELECT_CHEVRON = '<svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+  const selectUi = new Map();
+
+  function buildSelectMenu(sel) {
+    const ui = selectUi.get(sel);
+    if (!ui) return;
+    ui.menu.textContent = '';
+    Array.from(sel.options).forEach((opt, i) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'select-option';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(i === sel.selectedIndex));
+      btn.disabled = !!opt.disabled;
+      const label = document.createElement('span');
+      label.textContent = opt.textContent;
+      btn.appendChild(label);
+      if (i === sel.selectedIndex) btn.insertAdjacentHTML('beforeend', ICONS.check);
+      btn.addEventListener('click', () => {
+        if (sel.selectedIndex !== i) {
+          sel.selectedIndex = i;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        closeSelect(sel);
+        ui.trigger.focus();
+        syncSelectUi(sel);
+      });
+      ui.menu.appendChild(btn);
+    });
+  }
+
+  function syncSelectUi(sel) {
+    const ui = selectUi.get(sel);
+    if (!ui) return;
+    const opt = sel.options[sel.selectedIndex];
+    ui.valueEl.textContent = opt ? opt.textContent : '';
+    ui.trigger.disabled = sel.options.length === 0;
+    if (ui.menu.classList.contains('open')) buildSelectMenu(sel);
+  }
+
+  function closeSelect(sel) {
+    const ui = selectUi.get(sel);
+    if (!ui) return;
+    ui.menu.classList.remove('open');
+    ui.trigger.classList.remove('open');
+    ui.trigger.setAttribute('aria-expanded', 'false');
+  }
+
+  function openSelect(sel) {
+    const ui = selectUi.get(sel);
+    if (!ui || ui.trigger.disabled) return;
+    selectUi.forEach((_, key) => { if (key !== sel) closeSelect(key); });
+    buildSelectMenu(sel);
+    ui.menu.classList.add('open');
+    ui.trigger.classList.add('open');
+    ui.trigger.setAttribute('aria-expanded', 'true');
+  }
+
+  function enhanceSelect(sel) {
+    if (!sel || selectUi.has(sel)) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'select-wrap';
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    sel.hidden = true;
+
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.id = sel.id + '-trigger';
+    trigger.className = 'source-trigger select-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', sel.id + '-menu');
+    const valueEl = document.createElement('span');
+    valueEl.className = 'select-value';
+    trigger.appendChild(valueEl);
+    trigger.insertAdjacentHTML('beforeend', SELECT_CHEVRON);
+
+    /* 原 label[for=id] 改指到新按钮，点标签/读屏仍能定位到这个下拉 */
+    const label = document.querySelector('label[for="' + sel.id + '"]');
+    if (label) {
+      if (!label.id) label.id = sel.id + '-label';
+      label.htmlFor = trigger.id;
+      trigger.setAttribute('aria-labelledby', label.id);
+    } else if (sel.getAttribute('aria-label')) {
+      trigger.setAttribute('aria-label', sel.getAttribute('aria-label'));
+    }
+
+    const menu = document.createElement('div');
+    menu.id = sel.id + '-menu';
+    menu.className = 'popover select-menu';
+    menu.setAttribute('role', 'listbox');
+    const labelledBy = trigger.getAttribute('aria-labelledby');
+    if (labelledBy) menu.setAttribute('aria-labelledby', labelledBy);
+    else if (trigger.getAttribute('aria-label')) menu.setAttribute('aria-label', trigger.getAttribute('aria-label'));
+
+    wrap.append(trigger, menu);
+    selectUi.set(sel, { trigger, menu, valueEl });
+
+    trigger.addEventListener('click', () => {
+      if (menu.classList.contains('open')) closeSelect(sel);
+      else openSelect(sel);
+    });
+    trigger.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      openSelect(sel);
+      const opts = [...menu.querySelectorAll('.select-option')];
+      if (!opts.length) return;
+      const cur = opts.findIndex((b) => b.getAttribute('aria-selected') === 'true');
+      const at = cur < 0 ? 0 : Math.min(opts.length - 1, Math.max(0, cur + (e.key === 'ArrowDown' ? 1 : -1)));
+      opts[at].focus();
+    });
+    menu.addEventListener('keydown', (e) => {
+      const opts = [...menu.querySelectorAll('.select-option')];
+      const idx = opts.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!opts.length) return;
+        const next = (idx + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length;
+        opts[next].focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSelect(sel);
+        trigger.focus();
+      } else if (e.key === 'Tab') {
+        closeSelect(sel);
+      }
+    });
+    document.addEventListener('click', (e) => {
+      if (!wrap.contains(e.target)) closeSelect(sel);
+    });
+    sel.addEventListener('change', () => syncSelectUi(sel));
+    syncSelectUi(sel);
+  }
+
   /* ---------- 初始化 ---------- */
+  enhanceSelect(aiTarget);
+  enhanceSelect(playlistSource);
   syncPlaylistMode();
   applyBackground();
   applyFilters();
