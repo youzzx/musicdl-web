@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>MusicDL</title>
   <meta name="description" content="多平台音乐搜索、试听、歌单批量下载与歌词翻译工具" />
-  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg?v=3" />
+  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg?v=4" />
   <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png?v=3" />
   <link rel="apple-touch-icon" href="/static/avatar.png?v=3" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -28,7 +28,16 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#search" data-view-link="search">
-        <img class="brand-logo" src="/static/avatar.svg?v=3" alt="MusicDL" referrerPolicy="no-referrer" />
+        <svg class="brand-logo eq-logo" viewBox="0 0 256 256" role="img" aria-label="MusicDL">
+          <rect width="256" height="256" rx="56" fill="#111113" />
+          <g fill="#f5f5f7">
+            <rect class="eq-bar b1" x="49" y="108" width="22" height="40" rx="11" />
+            <rect class="eq-bar b2" x="83" y="72" width="22" height="112" rx="11" />
+            <rect class="eq-bar b3" x="117" y="48" width="22" height="160" rx="11" />
+            <rect class="eq-bar b4" x="151" y="84" width="22" height="88" rx="11" />
+            <rect class="eq-bar b5" x="185" y="104" width="22" height="48" rx="11" />
+          </g>
+        </svg>
         <span class="brand-name">MusicDL</span>
       </a>
 
@@ -127,12 +136,21 @@
             <span class="section-label">搜索进度</span>
             <span class="muted mono-num" id="consoleStatus">准备中…</span>
           </div>
-          <button class="btn-link" id="consoleToggle" type="button" aria-expanded="false">展开日志</button>
+          <button class="btn-link log-toggle" id="consoleToggle" type="button" aria-expanded="false">
+            <span class="toggle-label">展开日志</span>
+            <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
         </div>
         <div class="progress-track" role="progressbar" aria-label="搜索进度">
           <div class="progress-fill" id="consoleBar"></div>
         </div>
-        <div class="log-box" id="consoleBody" hidden></div>
+        <div class="collapse-box" id="consoleCollapse" aria-hidden="true">
+          <div class="collapse-inner">
+            <div class="log-box" id="consoleBody"></div>
+          </div>
+        </div>
       </div>
 
       <!-- 结果与批量操作统一模块 -->
@@ -232,7 +250,12 @@
             <h2 class="section-title" id="dlConsoleStatus">就绪</h2>
             <p class="section-sub" id="dlConsoleSub">等待下载任务</p>
           </div>
-          <button class="btn btn-outline btn-sm" id="dlLogToggle" type="button" aria-expanded="true">隐藏日志</button>
+          <button class="btn btn-outline btn-sm log-toggle" id="dlLogToggle" type="button" aria-expanded="true">
+            <span class="toggle-label">隐藏日志</span>
+            <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
         </div>
 
         <div class="summary-grid" id="dlSummaryGrid">
@@ -279,7 +302,11 @@
           <span class="section-label">运行日志</span>
           <span class="muted mono-num" id="dlLogCount">0 行</span>
         </div>
-        <div class="log-box open" id="dlRawLog"></div>
+        <div class="collapse-box open" id="dlLogCollapse" aria-hidden="false">
+          <div class="collapse-inner">
+            <div class="log-box open" id="dlRawLog"></div>
+          </div>
+        </div>
       </div>
     </section>
 

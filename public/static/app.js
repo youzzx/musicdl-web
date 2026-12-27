@@ -65,12 +65,19 @@
   /* ---------- Toast & Status ---------- */
   const toastEl = $('toast');
   let toastTimer = 0;
+  let toastHideTimer = 0;
   function showToast(text, kind = '') {
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
     toastEl.textContent = text;
     toastEl.className = 'toast' + (kind ? ' ' + kind : '');
     toastEl.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
+    void toastEl.offsetWidth;
+    toastEl.classList.add('open');
+    toastTimer = setTimeout(() => {
+      toastEl.classList.remove('open');
+      toastHideTimer = setTimeout(() => { toastEl.hidden = true; }, 220);
+    }, 2600);
   }
 
   const statusBar = $('statusBar');
@@ -81,6 +88,97 @@
     statusDot.className = 'status-dot' + (kind === 'warn' ? ' warn' : kind === 'err' ? ' err' : '');
   }
 
+  /* ---------- Sliding Indicators (Nav & Segmented Controls) ---------- */
+  const navEl = document.querySelector('.nav');
+  let navIndicator = null;
+  if (navEl) {
+    navIndicator = document.createElement('span');
+    navIndicator.className = 'nav-indicator';
+    navIndicator.setAttribute('aria-hidden', 'true');
+    navEl.appendChild(navIndicator);
+    navEl.classList.add('has-indicator');
+  }
+
+  function moveIndicator(ind, container, active, immediate = false) {
+    if (!ind) return;
+    if (!active || !container || !container.offsetParent) {
+      ind.classList.remove('visible');
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const bRect = active.getBoundingClientRect();
+    const w = bRect.width;
+    if (w <= 0) return;
+    const x = bRect.left - cRect.left;
+    const tf = `translate3d(${x}px, 0, 0) scaleX(${w})`;
+    if (immediate) {
+      const prev = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.transform = tf;
+      ind.classList.add('visible');
+      void ind.offsetWidth;
+      ind.style.transition = prev;
+      return;
+    }
+    ind.style.transform = tf;
+    ind.classList.add('visible');
+  }
+
+  function updateNavIndicator(immediate = false) {
+    if (!navEl || !navIndicator) return;
+    moveIndicator(navIndicator, navEl, navEl.querySelector('.nav-btn.active'), immediate);
+  }
+
+  function updateSegmentedIndicator(seg, immediate = false) {
+    if (!seg) return;
+    const ind = seg.querySelector(':scope > .seg-indicator');
+    const active = seg.querySelector(':scope > .seg-btn.active');
+    if (!ind) return;
+    if (!active || !seg.offsetParent) {
+      ind.classList.remove('visible');
+      return;
+    }
+    const sRect = seg.getBoundingClientRect();
+    const bRect = active.getBoundingClientRect();
+    if (bRect.width <= 0 || sRect.width <= 0) return;
+    const left = Math.max(0, bRect.left - sRect.left);
+    const right = Math.max(0, sRect.right - bRect.right);
+    const cp = `inset(0 ${right}px 0 ${left}px round 3px)`;
+    if (immediate) {
+      const prev = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.clipPath = cp;
+      ind.classList.add('visible');
+      void ind.offsetWidth;
+      ind.style.transition = prev;
+      return;
+    }
+    ind.style.clipPath = cp;
+    ind.classList.add('visible');
+  }
+
+  function updateAllSegmentedIndicators(immediate = false) {
+    document.querySelectorAll('.segmented').forEach((seg) => updateSegmentedIndicator(seg, immediate));
+  }
+
+  document.querySelectorAll('.segmented').forEach((seg) => {
+    const ind = document.createElement('span');
+    ind.className = 'seg-indicator';
+    ind.setAttribute('aria-hidden', 'true');
+    seg.prepend(ind);
+    seg.classList.add('has-indicator');
+  });
+
+  window.addEventListener('resize', () => {
+    updateNavIndicator(true);
+    updateAllSegmentedIndicators(true);
+  });
+
+  if (typeof ResizeObserver !== 'undefined' && navEl) {
+    const navRo = new ResizeObserver(() => updateNavIndicator(false));
+    navEl.querySelectorAll('.nav-btn').forEach((b) => navRo.observe(b));
+  }
+
   /* ---------- View Routing (Search / Playlist / Downloads / Settings) ---------- */
   const VIEWS = {
     search: $('viewSearch'),
@@ -88,10 +186,19 @@
     downloads: $('viewDownloads'),
     settings: $('viewSettings'),
   };
+  const VIEW_ORDER = { search: 0, playlist: 1, downloads: 2, settings: 3 };
   let activeView = 'search';
 
-  function switchView(name) {
+  function triggerEnterClass(el, cls) {
+    el.classList.remove('enter-next', 'enter-prev', 'enter-fade', 'tab-enter');
+    void el.offsetWidth;
+    el.classList.add(cls);
+  }
+
+  function switchView(name, opts = {}) {
     if (!VIEWS[name]) name = 'search';
+    const prev = activeView;
+    const changed = prev !== name;
     activeView = name;
     Object.entries(VIEWS).forEach(([k, el]) => {
       el.hidden = k !== name;
@@ -102,6 +209,16 @@
       btn.setAttribute('aria-selected', String(on));
     });
     $('openSettingsBtn').classList.toggle('active', name === 'settings');
+    if (changed && !opts.silent) {
+      const cls = prev === 'settings' || name === 'settings'
+        ? 'enter-fade'
+        : (VIEW_ORDER[name] > VIEW_ORDER[prev] ? 'enter-next' : 'enter-prev');
+      triggerEnterClass(VIEWS[name], cls);
+    }
+    requestAnimationFrame(() => {
+      updateNavIndicator(Boolean(opts.immediate));
+      updateAllSegmentedIndicators(true);
+    });
     if (name === 'settings') {
       if (activeSettingsTab === 'cookie') loadCookies();
       if (activeSettingsTab === 'ai') loadAiConfig();
@@ -157,6 +274,7 @@
     document.querySelectorAll('#themeSwitch .seg-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.themeValue === settings.theme);
     });
+    updateSegmentedIndicator($('themeSwitch'));
   }
 
   document.querySelectorAll('#themeSwitch .seg-btn').forEach((btn) => {
@@ -268,13 +386,16 @@
   let activeSettingsTab = 'bg';
 
   function showSettingsTab(key) {
+    const changed = activeSettingsTab !== key;
     activeSettingsTab = key;
     SETTINGS_TABS.forEach((t) => {
       const on = t.key === key;
       t.btn.classList.toggle('active', on);
       t.btn.setAttribute('aria-selected', String(on));
       t.page.hidden = !on;
+      if (on && changed) triggerEnterClass(t.page, 'tab-enter');
     });
+    updateSegmentedIndicator($('tabBg')?.closest('.segmented'));
     if (key === 'cookie') loadCookies();
     if (key === 'ai') loadAiConfig();
   }
@@ -729,29 +850,51 @@
     }
     return arr.slice(0, count);
   }
-  function renderQuickLinks() {
+  const REROLL_SVG =
+    '<svg class="reroll-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    + '<path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>';
+  let quickRerollBtn = null;
+  let rerollTimer = 0;
+
+  function ensureQuickReroll() {
+    if (quickRerollBtn) return quickRerollBtn;
+    quickRerollBtn = document.createElement('button');
+    quickRerollBtn.type = 'button';
+    quickRerollBtn.className = 'btn-link quick-reroll';
+    quickRerollBtn.innerHTML = `${REROLL_SVG}<span>换一组</span>`;
+    quickRerollBtn.addEventListener('click', () => {
+      clearTimeout(rerollTimer);
+      quickRerollBtn.classList.remove('spinning');
+      void quickRerollBtn.offsetWidth;
+      quickRerollBtn.classList.add('spinning');
+      rerollTimer = setTimeout(() => quickRerollBtn.classList.remove('spinning'), 380);
+      renderQuickLinks(true);
+    });
+    return quickRerollBtn;
+  }
+
+  function renderQuickLinks(animate = false) {
     if (!quickLinksEl) return;
-    quickLinksEl.innerHTML = '';
-    pickRandomQuick(3).forEach((name) => {
+    const reroll = ensureQuickReroll();
+    quickLinksEl.querySelectorAll('.quick-artist').forEach((el) => el.remove());
+    const frag = document.createDocumentFragment();
+    pickRandomQuick(3).forEach((name, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'btn btn-outline btn-sm';
+      btn.className = 'btn btn-outline btn-sm quick-artist' + (animate ? ' quick-enter' : '');
+      if (animate) btn.style.setProperty('--q-delay', `${idx * 45}ms`);
       btn.textContent = name;
       btn.addEventListener('click', () => {
         keyword.value = name;
         keywordClear.hidden = false;
         doSearch();
       });
-      quickLinksEl.appendChild(btn);
+      frag.appendChild(btn);
     });
-    const reroll = document.createElement('button');
-    reroll.type = 'button';
-    reroll.className = 'btn-link';
-    reroll.textContent = '换一组';
-    reroll.addEventListener('click', renderQuickLinks);
-    quickLinksEl.appendChild(reroll);
+    quickLinksEl.insertBefore(frag, reroll.parentNode === quickLinksEl ? reroll : null);
+    if (reroll.parentNode !== quickLinksEl) quickLinksEl.appendChild(reroll);
   }
-  renderQuickLinks();
+  renderQuickLinks(false);
 
   /* ---------- Search & Streaming Console ---------- */
   const searchBtn = $('searchBtn');
@@ -759,6 +902,7 @@
   const consoleStatus = $('consoleStatus');
   const consoleBar = $('consoleBar');
   const consoleBody = $('consoleBody');
+  const consoleCollapse = $('consoleCollapse');
   const consoleToggle = $('consoleToggle');
   const resultsEl = $('results');
   const batchBar = $('batchBar');
@@ -778,11 +922,18 @@
   let previewOnly = false;
   const selectedIds = new Set();
 
+  function setCollapseOpen(collapseEl, toggleBtn, open, openLabel, closedLabel) {
+    collapseEl.classList.toggle('open', open);
+    collapseEl.setAttribute('aria-hidden', String(!open));
+    toggleBtn.setAttribute('aria-expanded', String(open));
+    const lbl = toggleBtn.querySelector('.toggle-label');
+    if (lbl) lbl.textContent = open ? openLabel : closedLabel;
+    else toggleBtn.textContent = open ? openLabel : closedLabel;
+  }
+
   consoleToggle.addEventListener('click', () => {
-    const open = consoleBody.hidden;
-    consoleBody.hidden = !open;
-    consoleToggle.textContent = open ? '收起日志' : '展开日志';
-    consoleToggle.setAttribute('aria-expanded', String(open));
+    const open = !consoleCollapse.classList.contains('open');
+    setCollapseOpen(consoleCollapse, consoleToggle, open, '收起日志', '展开日志');
   });
 
   function logLine(target, text, cls = '') {
@@ -870,8 +1021,10 @@
       const row = document.createElement('div');
       const isCur = Boolean(currentSong && currentSong.id === r.id);
       row.className = 'result-row'
+        + (idx < 14 ? ' row-enter' : '')
         + (selectedIds.has(r.id) ? ' picked' : '')
         + (isCur ? ' is-current' + (!audioEl.paused ? ' is-playing' : '') : '');
+      if (idx < 14) row.style.setProperty('--row-delay', `${idx * 24}ms`);
       row.dataset.id = r.id;
 
       const artist = String(r.singers || '').trim();
@@ -1025,9 +1178,7 @@
     searchBtn.textContent = '搜索中…';
     consoleCard.hidden = false;
     consoleBody.innerHTML = '';
-    consoleBody.hidden = true;
-    consoleToggle.textContent = '展开日志';
-    consoleToggle.setAttribute('aria-expanded', 'false');
+    setCollapseOpen(consoleCollapse, consoleToggle, false, '收起日志', '展开日志');
     consoleBar.style.width = '0%';
     consoleStatus.textContent = '准备中…';
     progTotal = 0;
@@ -1117,6 +1268,7 @@
   const dlEmpty = $('dlEmpty');
   const dlClearDone = $('dlClearDone');
   const dlRawLog = $('dlRawLog');
+  const dlLogCollapse = $('dlLogCollapse');
   const dlLogToggle = $('dlLogToggle');
   const dlLogCount = $('dlLogCount');
   const navDlCount = $('navDlCount');
@@ -1149,10 +1301,8 @@
   }
 
   dlLogToggle.addEventListener('click', () => {
-    const open = dlRawLog.hidden;
-    dlRawLog.hidden = !open;
-    dlLogToggle.textContent = open ? '隐藏日志' : '显示日志';
-    dlLogToggle.setAttribute('aria-expanded', String(open));
+    const open = !dlLogCollapse.classList.contains('open');
+    setCollapseOpen(dlLogCollapse, dlLogToggle, open, '隐藏日志', '显示日志');
   });
 
   dlClearDone.addEventListener('click', resetDownloads);
@@ -1253,10 +1403,14 @@
       });
     });
     dupMask.hidden = false;
+    void dupMask.offsetWidth;
+    dupMask.classList.add('open');
   }
 
+  let dupCloseTimer = 0;
   function closeDupModal(mode) {
-    dupMask.hidden = true;
+    clearTimeout(dupCloseTimer);
+    dupMask.classList.remove('open');
     const out = dupState.rows.map((r, i) => {
       const row = dupList.querySelector(`.dup-row[data-i="${i}"]`);
       return { song: r.song, keep: Boolean(row && row.querySelector('.dup-keep').checked) };
@@ -1264,6 +1418,7 @@
     const cb = dupState.resolve;
     dupState.resolve = null;
     dupState.rows = [];
+    dupCloseTimer = setTimeout(() => { dupMask.hidden = true; }, 220);
     if (cb) cb(mode === 'cancel' ? null : out);
   }
 
@@ -1424,6 +1579,7 @@
     const isTxt = playlistSource.value === 'txt';
     playlistText.hidden = !isTxt;
     playlistUrl.hidden = isTxt;
+    updateSegmentedIndicator($('playlistSourceTabs'));
   }
 
   document.querySelectorAll('#playlistSourceTabs .seg-btn').forEach((btn) => {
@@ -1678,7 +1834,12 @@
     setPlayerArt(song);
     playerFill.style.width = '0%';
     playerTime.textContent = '0:00 / 0:00';
-    player.hidden = false;
+    clearTimeout(playerHideTimer);
+    if (player.hidden) {
+      player.hidden = false;
+      void player.offsetWidth;
+    }
+    player.classList.add('open');
     document.body.classList.add('has-player');
     syncPlayingRow();
     audioEl.src = `/api/stream?id=${encodeURIComponent(song.id)}`;
@@ -1695,6 +1856,7 @@
     }
   }
 
+  let playerHideTimer = 0;
   playerPlay.addEventListener('click', () => {
     if (!audioEl.getAttribute('src')) return;
     if (audioEl.paused) audioEl.play().catch(() => {});
@@ -1703,9 +1865,12 @@
   playerClose.addEventListener('click', () => {
     audioEl.pause();
     audioEl.removeAttribute('src');
-    player.hidden = true;
-    player.classList.remove('playing');
-    document.body.classList.remove('has-player');
+    player.classList.remove('playing', 'open');
+    document.body.classList.remove('has-player', 'is-playing');
+    clearTimeout(playerHideTimer);
+    playerHideTimer = setTimeout(() => {
+      if (!player.classList.contains('open')) player.hidden = true;
+    }, 340);
     setPlayerArt(null);
     currentSong = null;
     resetPreviewBtn();
@@ -1752,9 +1917,14 @@
   });
   playerTrack.addEventListener('pointercancel', () => { seeking = false; });
 
+  const setPlayingState = (on) => {
+    player.classList.toggle('playing', on);
+    document.body.classList.toggle('is-playing', on);
+  };
+
   audioEl.addEventListener('error', () => {
     if (!audioEl.getAttribute('src')) return;
-    player.classList.remove('playing');
+    setPlayingState(false);
     if (currentBtn) {
       currentBtn.textContent = '试听';
       currentBtn.classList.remove('active');
@@ -1766,22 +1936,22 @@
     if (currentBtn && !audioEl.paused) currentBtn.textContent = '缓冲中';
   });
   audioEl.addEventListener('playing', () => {
-    player.classList.add('playing');
+    setPlayingState(true);
     if (currentBtn) { currentBtn.textContent = '暂停'; currentBtn.classList.add('active'); }
     syncPlayingRow();
   });
   audioEl.addEventListener('play', () => {
-    player.classList.add('playing');
+    setPlayingState(true);
     if (currentBtn) { currentBtn.textContent = '暂停'; currentBtn.classList.add('active'); }
     syncPlayingRow();
   });
   audioEl.addEventListener('pause', () => {
-    player.classList.remove('playing');
+    setPlayingState(false);
     if (currentBtn) currentBtn.textContent = '试听';
     syncPlayingRow();
   });
   audioEl.addEventListener('ended', () => {
-    player.classList.remove('playing');
+    setPlayingState(false);
     playerFill.style.width = '0%';
     if (currentBtn) currentBtn.textContent = '试听';
     syncPlayingRow();
@@ -1831,10 +2001,22 @@
   setInterval(checkHealth, 30000);
 
   const hash = location.hash;
-  if (hash === '#playlist') switchView('playlist');
-  else if (hash === '#downloads') switchView('downloads');
+  if (hash === '#playlist') switchView('playlist', { silent: true, immediate: true });
+  else if (hash === '#downloads') switchView('downloads', { silent: true, immediate: true });
   else if (hash === '#bg' || hash === '#cookie' || hash === '#ai') {
-    switchView('settings');
+    switchView('settings', { silent: true, immediate: true });
     showSettingsTab(hash.slice(1));
+  } else {
+    triggerEnterClass(VIEWS.search, 'enter-fade');
+  }
+  requestAnimationFrame(() => {
+    updateNavIndicator(true);
+    updateAllSegmentedIndicators(true);
+  });
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      updateNavIndicator(true);
+      updateAllSegmentedIndicators(true);
+    });
   }
 })();

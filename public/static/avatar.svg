@@ -1,11 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <style>
+    .eq{transform-box:fill-box;transform-origin:center;animation:eq 1.8s cubic-bezier(.45,0,.55,1) infinite}
+    .eq2{animation-delay:.22s;animation-duration:1.55s}
+    .eq3{animation-delay:.44s;animation-duration:1.35s}
+    .eq4{animation-delay:.66s;animation-duration:1.65s}
+    .eq5{animation-delay:.88s;animation-duration:1.9s}
+    @keyframes eq{0%,100%{transform:scaleY(1)}50%{transform:scaleY(.52)}}
+    @media(prefers-reduced-motion:reduce){.eq{animation:none}}
+  </style>
   <rect width="256" height="256" rx="56" fill="#111113"/>
-  <!-- Minimal monochrome equalizer bars (centered horizontally at x=128) -->
   <g fill="#f5f5f7">
-    <rect x="49" y="108" width="22" height="40" rx="11"/>
-    <rect x="83" y="72" width="22" height="112" rx="11"/>
-    <rect x="117" y="48" width="22" height="160" rx="11"/>
-    <rect x="151" y="84" width="22" height="88" rx="11"/>
-    <rect x="185" y="104" width="22" height="48" rx="11"/>
+    <rect class="eq" x="49" y="108" width="22" height="40" rx="11"/>
+    <rect class="eq eq2" x="83" y="72" width="22" height="112" rx="11"/>
+    <rect class="eq eq3" x="117" y="48" width="22" height="160" rx="11"/>
+    <rect class="eq eq4" x="151" y="84" width="22" height="88" rx="11"/>
+    <rect class="eq eq5" x="185" y="104" width="22" height="48" rx="11"/>
   </g>
 </svg>
