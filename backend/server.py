@@ -1455,22 +1455,24 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
                     break
             if not connected:
                 break
+            active = list(search_futs) + list(download_futs)
+            if active:
+                # 事件很多时也不能跳过完成处理；事件为空才短暂等待新完成。
+                done, _ = _futures_wait(active, timeout=0.05 if event_queue.empty() else 0,
+                                        return_when=FIRST_COMPLETED)
+                for fut in done:
+                    if fut in search_futs:
+                        handle_search_done(fut)
+                    elif fut in download_futs:
+                        handle_download_done(fut)
+            # 先处理已完成结果，再判定超时，避免已完成但尚未取回的任务被误判。
             expire_deadlines()
             if not connected:
                 break
             if not search_futs and not download_futs and not pending_download and not pending_search:
                 break
-            active = list(search_futs) + list(download_futs)
             if not active:
                 continue
-            # 事件很多时也不能跳过完成处理；事件为空才短暂等待新完成。
-            done, _ = _futures_wait(active, timeout=0.05 if event_queue.empty() else 0,
-                                    return_when=FIRST_COMPLETED)
-            for fut in done:
-                if fut in search_futs:
-                    handle_search_done(fut)
-                elif fut in download_futs:
-                    handle_download_done(fut)
         finished = connected and not search_futs and not download_futs and not pending_download and not pending_search
         if finished and connected:
             send({"type": "finished", "ok": counts["ok"], "failed": counts["failed"],
