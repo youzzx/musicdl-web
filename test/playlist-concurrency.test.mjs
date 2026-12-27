@@ -38,6 +38,8 @@ test('concurrency env parsing defaults, clamps and falls back', () => {
   assert.equal(envInt('X', 4, 1, 16, { X: '2' }), 2);
   assert.equal(envInt('X', 4, 1, 16, { X: '100' }), 16);
   assert.equal(envInt('X', 4, 1, 16, { X: 'nope' }), 4);
+  assert.equal(envInt('X', 4, 1, 16, { X: '4abc' }), 4);
+  assert.equal(envInt('X', 4, 1, 16, { X: '2.5' }), 4);
 });
 
 test('playlist pipeline enforces concurrency, overlaps search/download and bounds backlog', async () => {
@@ -168,6 +170,116 @@ test('download queue is bounded and search completion triggers download immediat
     peak = Math.max(peak, pending + running);
   }
   assert.ok(peak <= 9, `download backlog peak ${peak}`);
+});
+
+test('search timeout keeps concurrency bounded and still finishes the playlist', async () => {
+  const events = [];
+  const tracks = Array.from({ length: 5 }, (_, i) => ({ title: `t${i}` }));
+  let activeSearch = 0;
+  let maxSearch = 0;
+  const counts = await runPlaylistPipeline({
+    tracks,
+    searchWorkers: 2,
+    downloadWorkers: 1,
+    downloadQueue: 2,
+    searchTimeoutMs: 60,
+    downloadTimeoutMs: 5000,
+    emit: (e) => { events.push(e); return true; },
+    search: async (idx, _track, signal) => {
+      activeSearch += 1;
+      maxSearch = Math.max(maxSearch, activeSearch);
+      try {
+        if (idx === 0) {
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', resolve, { once: true });
+            setTimeout(resolve, 300);
+          });
+        } else {
+          await tick(10);
+        }
+        return {
+          chosen: { song: { song_name: `t${idx}`, singers: 'a', ext: 'mp3' } },
+          candidates: [],
+        };
+      } finally {
+        activeSearch -= 1;
+      }
+    },
+    download: async () => ({ ok: true, saved: [{ save_path: '/x.mp3' }] }),
+  });
+  assert.ok(maxSearch <= 2, `search concurrency ${maxSearch}`);
+  assert.equal(counts.failed, 1);
+  assert.equal(counts.ok, 4);
+  const fin = events.filter((e) => e.type === 'finished');
+  assert.equal(fin.length, 1);
+  assert.equal(fin[0].ok + fin[0].failed + fin[0].skipped, 5);
+  const zeroTerm = events.filter((e) => e.index === 0 && ['track_done', 'track_error', 'track_skipped'].includes(e.type));
+  assert.equal(zeroTerm.length, 1);
+  assert.equal(zeroTerm[0].type, 'track_error');
+});
+
+test('download timeout keeps worker slot until abort settles and isolates failure', async () => {
+  const events = [];
+  const tracks = Array.from({ length: 3 }, (_, i) => ({ title: `d${i}` }));
+  let activeDownload = 0;
+  let maxDownload = 0;
+  const counts = await runPlaylistPipeline({
+    tracks,
+    searchWorkers: 3,
+    downloadWorkers: 1,
+    downloadQueue: 3,
+    searchTimeoutMs: 5000,
+    downloadTimeoutMs: 30,
+    emit: (e) => { events.push(e); return true; },
+    search: async (idx) => ({
+      chosen: { song: { song_name: `d${idx}`, singers: 'a', ext: 'mp3' } },
+      candidates: [],
+    }),
+    download: async (idx, _info, signal) => {
+      activeDownload += 1;
+      maxDownload = Math.max(maxDownload, activeDownload);
+      try {
+        if (idx === 0) {
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', resolve, { once: true });
+            setTimeout(resolve, 300);
+          });
+          return { ok: false, error: 'aborted' };
+        }
+        return { ok: true, saved: [{ save_path: '/d.mp3' }] };
+      } finally {
+        activeDownload -= 1;
+      }
+    },
+  });
+  assert.ok(maxDownload <= 1, `download concurrency ${maxDownload}`);
+  assert.equal(counts.failed, 1);
+  assert.equal(counts.ok, 2);
+  const fin = events.filter((e) => e.type === 'finished');
+  assert.equal(fin.length, 1);
+  assert.equal(fin[0].failed, 1);
+  assert.equal(fin[0].ok + fin[0].failed + fin[0].skipped, 3);
+});
+
+test('download exception is isolated while other tracks complete', async () => {
+  const events = [];
+  const counts = await runPlaylistPipeline({
+    tracks: [{ title: 'a' }, { title: 'b' }, { title: 'c' }],
+    emit: (e) => { events.push(e); return true; },
+    search: async (idx) => ({
+      chosen: { song: { song_name: `s${idx}`, singers: 'x', ext: 'mp3' } },
+      candidates: [],
+    }),
+    download: async (idx) => {
+      if (idx === 1) throw new Error('postprocess boom');
+      return { ok: true, saved: [{ save_path: '/ok.mp3' }] };
+    },
+  });
+  assert.equal(counts.ok, 2);
+  assert.equal(counts.failed, 1);
+  const fin = events.at(-1);
+  assert.equal(fin.type, 'finished');
+  assert.equal(fin.ok + fin.failed + fin.skipped, 3);
 });
 
 test('single track changing source only yields one terminal event', async () => {

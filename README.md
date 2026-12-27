@@ -79,19 +79,19 @@ npm test
 npm run test:python
 ```
 
-测试覆盖端点校验、上游 URL 安全校验、来源注册、重复检测辅助函数，以及歌单流水线的并发上限、搜索/下载重叠、有界下载队列、换源单终态、断连停止派发、`finished` 计数守恒、同名文件不覆盖、两套前端状态映射一致与乱序索引更新。`npm run test:python` 需使用安装了 `backend/requirements.txt` 依赖的 Python 环境（本机可通过 `PYTHONPATH` 指向 `.pylibs`）。
+测试覆盖端点校验、上游 URL 安全校验、来源注册、重复检测辅助函数，以及歌单流水线的并发上限、搜索/下载重叠、有界下载队列、换源单终态、断连停止派发与临时目录清理、搜索/下载超时隔离、`finished` 计数守恒、同名文件不覆盖、两套前端状态映射一致与乱序索引更新。`npm run test:python` 需使用安装了 `backend/requirements.txt` 依赖的 Python 环境（本机可通过 `PYTHONPATH` 指向 `.pylibs`）。
 
 ## Docker
 
 ### Node 网关镜像
 
 ```bash
-docker build -t musicdl-web:2.1.0-beta.2 .
+docker build -t musicdl-web:2.1.0-beta.3 .
 docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
   -e MUSICDL_REMOTE=http://your-musicdl-host:3000 \
   -v "$PWD/downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.1.0-beta.2
+  musicdl-web:2.1.0-beta.3
 ```
 
 或 `docker compose up -d`。
@@ -102,11 +102,11 @@ docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
 
 ```bash
 cd backend
-docker build -t musicdl-web:2.1.0-beta.2 .
+docker build -t musicdl-web:2.1.0-beta.3 .
 docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
   -v "$PWD/../downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.1.0-beta.2
+  musicdl-web:2.1.0-beta.3
 ```
 
 镜像内服务监听 `0.0.0.0:3000`（容器内已设置 `MUSICDL_PORT=3000`），包含 `ffmpeg` 和 `musicdl==2.14.2`。
@@ -151,7 +151,7 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | POST | `/api/download` · `/api/download/stream` | 下载音频 |
 | POST | `/api/check-duplicates` | 检查重复文件 |
 | POST | `/api/playlist/parse` | 解析歌单 |
-| POST | `/api/playlist/download/stream` | 歌单并发流水线批量下载，NDJSON 流（事件含 `track_start`/`track_selected`/`track_queued`/`track_downloading`/`track_processing`/`track_done`/`track_error`/`track_skipped`/`finished`） |
+| POST | `/api/playlist/download/stream` | 歌单并发流水线批量下载，NDJSON 流（事件含 `track_start`/`track_selected`/`track_queued`/`track_downloading`/`track_processing`/`track_retry`/`track_done`/`track_error`/`track_skipped`/`finished`） |
 | GET | `/api/quality/status` | Python 版：质量检测索引汇总 |
 | POST | `/api/quality/scan` | Python 版：扫描下载目录进行质量检测 |
 
@@ -182,8 +182,9 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 - 项目不存储、不传播音乐文件；搜索与下载依赖第三方音乐平台接口，部分来源可能变慢或失效。
 - 下载后的后处理会写入标签、封面和歌词，并非只保留原始音频。
 - Node 模式优先使用内置 Python 后端执行搜索/解析；下载器、歌单下载流程与部分配置仍由 Node 实现。两种模式的来源数量与功能因此不同，以 `/api/health`、`/api/sources` 实际返回为准。
-- 版本 `2.1.0-beta.2` 的歌单并发优化点在本地标签 `pre-playlist-concurrency`（基线提交 `b7387a5`）之后；回滚到优化前可执行 `git switch --detach pre-playlist-concurrency`。
-- Python 并发说明：`MusicClient` 的 session/audio_link_tester 会按请求重建，不能共享缓存实例，因此 `get_client` 改为每次创建独立客户端；歌单任务使用 `.temp/playlist/<run>/task_<index>` 独立目录，`_flatten_output`/`_tidy_output` 只处理当前任务目录，最终文件名在锁内选名后移动，避免覆盖。超时由请求级超时与协作取消共同处理，`Future.cancel()` 只取消未开始任务；客户端断开后停止派发新任务并由 worker 清理临时目录。
+- 版本 `2.1.0-beta.3` 的歌单并发优化点在本地标签 `pre-playlist-concurrency`（基线提交 `b7387a5`）之后；回滚到优化前可执行 `git switch --detach pre-playlist-concurrency`。
+- Python 并发说明：`MusicClient` 的 session/audio_link_tester 会按请求重建，不能共享缓存实例，因此 `get_client` 改为每次创建独立客户端；歌单任务使用 `.temp/playlist/<run>/task_<index>` 独立目录，`_flatten_output`/`_tidy_output` 只处理当前任务目录，最终文件名在锁内选名后移动，避免覆盖。超时由请求级超时与协作取消共同处理，`Future.cancel()` 只取消未开始任务；客户端断开后停止派发新任务并等待正在运行任务（最多 5 秒）清理临时目录。
+- Node 与 Python 的单曲搜索到超时都会带着已返回的候选继续匹配；主调度在单曲超时后先记失败，但保留工作槽位直到实际 worker 退出，避免真实并发超过配置上限。Node 下载后的 `track_processing` 目前只是事件状态，不存在 Python 版那样的刮削/标签后处理。
 
 <details>
 <summary>手机上的样子</summary>

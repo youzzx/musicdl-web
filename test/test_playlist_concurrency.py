@@ -1,9 +1,12 @@
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "backend"))
@@ -107,6 +110,144 @@ class PlaylistPipelineTests(unittest.TestCase):
         self.assertEqual(fin["ok"], 1)
         slow = [e for e in events if e.get("index") == 2 and e["type"] == "track_error"]
         self.assertEqual(len(slow), 1)
+
+    def test_disconnect_waits_for_started_worker_cleanup(self):
+        old_output = server.OUTPUT_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                server.OUTPUT_DIR = tmp
+                events = []
+                started = threading.Event()
+                count = [0]
+
+                def emit(ev):
+                    events.append(ev)
+                    count[0] += 1
+                    # 允许首个 track_start，后续事件写失败 → 任务已启动后断连
+                    return count[0] < 2
+
+                def search_fn(idx, track, task_dir, cancel_event):
+                    started.set()
+                    cancel_event.wait(1.0)
+                    return {"chosen": None, "error": "cancelled"}
+
+                server._playlist_run_pipeline(
+                    [{"title": "a"}, {"title": "b"}], ["QQMusicClient"], emit, search_fn,
+                    lambda *a: {"ok": True, "saved": [], "error": ""},
+                    2, 1, 2, search_timeout=5, download_timeout=5)
+                self.assertTrue(started.is_set())
+                self.assertFalse(any(e["type"] == "finished" for e in events))
+                temp_root = os.path.join(tmp, ".temp", "playlist")
+                self.assertFalse(os.path.exists(temp_root) and os.listdir(temp_root))
+        finally:
+            server.OUTPUT_DIR = old_output
+
+    def test_download_timeout_and_retry_on_postprocess_failure(self):
+        old_output = server.OUTPUT_DIR
+        old_timeout = server.PLAYLIST_DOWNLOAD_TIMEOUT
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                server.OUTPUT_DIR = tmp
+                # 下载阶段超时：任务应记一次 timeout 失败，另一首仍能完成
+                events = []
+                tracks = [{"title": "slow"}, {"title": "ok"}]
+
+                def search_fn(idx, track, task_dir, cancel_event):
+                    song = types.SimpleNamespace(source="QQMusicClient", song_name=track["title"],
+                                                 singers="a", ext="mp3", file_size="1 MB")
+                    return {"track": track, "chosen": {"song": song}, "candidates": [], "error": ""}
+
+                def download_fn(idx, info, task_dir, cancel_event, events_q):
+                    if idx == 0:
+                        cancel_event.wait(0.25)
+                        return {"ok": True, "saved": [{"save_path": "/tmp/late.mp3"}], "error": ""}
+                    return {"ok": True, "saved": [{"save_path": "/tmp/ok.mp3"}], "error": ""}
+
+                server._playlist_run_pipeline(tracks, ["QQMusicClient"],
+                                              lambda e: events.append(e) or True,
+                                              search_fn, download_fn, 2, 1, 2,
+                                              search_timeout=1, download_timeout=0.03)
+                fin = [e for e in events if e["type"] == "finished"][0]
+                self.assertEqual(fin["total"], 2)
+                self.assertEqual(fin["ok"] + fin["failed"] + fin["skipped"], 2)
+                self.assertEqual(fin["failed"], 1)
+                self.assertEqual(fin["ok"], 1)
+                slow = [e for e in events if e.get("index") == 0 and
+                        e["type"] in ("track_done", "track_error", "track_skipped")]
+                self.assertEqual(len(slow), 1)
+                self.assertEqual(slow[0]["type"], "track_error")
+
+                # 首选下载失败、次选后处理异常、第三候选成功：只返回一次成功并记录换源
+                events.clear()
+                songs = [types.SimpleNamespace(source="QQMusicClient", song_name=f"s{i}",
+                                               singers="a", ext="mp3", file_size="1 MB")
+                         for i in range(3)]
+                candidates = [{"song": s} for s in songs]
+                info = {"track": {"title": "s"}, "chosen": {"song": songs[0]},
+                        "candidates": candidates, "error": ""}
+                calls = []
+                stages = []
+
+                class FakeClient:
+                    def __init__(self, source):
+                        self.source = source
+
+                    def download(self, song_infos=None):
+                        song = song_infos[0]
+                        calls.append(song.song_name)
+                        if song.song_name == "s0":
+                            return []
+                        return [types.SimpleNamespace(song_name=song.song_name,
+                                                      source="QQMusicClient",
+                                                      save_path=f"/tmp/{song.song_name}.mp3")]
+
+                def fake_finalize(song, downloaded, client=None, progress=None, task_root=None):
+                    if downloaded[0].song_name == "s1":
+                        raise RuntimeError("postprocess boom")
+                    return [{"save_path": f"/tmp/{downloaded[0].song_name}.mp3"}]
+
+                with mock.patch.object(server, "get_client", return_value=FakeClient("QQMusicClient")), \
+                        mock.patch.object(server, "_finalize_download", side_effect=fake_finalize):
+                    result = server._playlist_download_one(
+                        info, task_root=tmp, cancel_event=threading.Event(),
+                        stage_callback=stages.append)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["saved"], [{"save_path": "/tmp/s2.mp3"}])
+                self.assertEqual(calls, ["s0", "s1", "s2"])
+                self.assertEqual(stages.count("retry"), 2)
+                self.assertIn("processing", stages)
+        finally:
+            server.OUTPUT_DIR = old_output
+            server.PLAYLIST_DOWNLOAD_TIMEOUT = old_timeout
+
+    def test_disconnect_cleans_unstarted_task_directories(self):
+        old_output = server.OUTPUT_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                server.OUTPUT_DIR = tmp
+                events = []
+
+                def emit(ev):
+                    events.append(ev)
+                    return False  # 首个事件写失败：模拟客户端已断开
+
+                started = []
+
+                def search_fn(idx, track, task_dir, cancel_event):
+                    started.append(idx)
+                    return {"chosen": None, "error": "cancelled"}
+
+                server._playlist_run_pipeline(
+                    [{"title": "a"}, {"title": "b"}, {"title": "c"}],
+                    ["QQMusicClient"], emit, search_fn,
+                    lambda *a: {"ok": True, "saved": [], "error": ""},
+                    2, 1, 2, search_timeout=1, download_timeout=1)
+                self.assertFalse(any(e["type"] == "finished" for e in events))
+                self.assertEqual(started, [])
+                temp_root = os.path.join(tmp, ".temp", "playlist")
+                self.assertFalse(os.path.exists(temp_root) and os.listdir(temp_root))
+        finally:
+            server.OUTPUT_DIR = old_output
 
     def test_report_source_only_one_terminal(self):
         events = []

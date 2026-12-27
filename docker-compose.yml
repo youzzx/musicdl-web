@@ -1,7 +1,7 @@
 services:
   musicdl-web:
     build: .
-    image: musicdl-web:2.1.0-beta.2
+    image: musicdl-web:2.1.0-beta.3
     container_name: musicdl-web
     ports:
       # 默认只绑定本机；局域网访问前请先加一层鉴权或反向代理。

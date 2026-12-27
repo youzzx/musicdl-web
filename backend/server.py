@@ -1147,18 +1147,24 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
                     if songs:
                         return src, songs, None
                     if attempt < 1:
-                        time.sleep(1.0)
+                        if cancel_event is not None:
+                            if cancel_event.wait(1.0):
+                                return src, [], "已取消"
+                        else:
+                            time.sleep(1.0)
                 return src, [], last_err
             except Exception as exc:
                 return src, [], f"{src}: {type(exc).__name__}: {exc}"
         futs = {pool.submit(run_src, src): src for src in srcs}
-        done, pending = _futures_wait(list(futs), timeout=PLAYLIST_TRACK_TIMEOUT)
-        for f in done:
+        remaining = set(futs)
+        deadline = time.monotonic() + PLAYLIST_TRACK_TIMEOUT
+
+        def collect_source(f):
             try:
                 src, songs, err = f.result()
             except Exception as exc:
                 errors.append(f"{futs.get(f, '来源')}: {type(exc).__name__}: {exc}")
-                continue
+                return
             if err:
                 errors.append(err)
             for song in songs or []:
@@ -1174,11 +1180,25 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
                     "source": getattr(song, "source", ""),
                     "query_source": src,
                 })
-        for f in pending:
-            errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
+
+        while remaining:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            done, _ = _futures_wait(list(remaining), timeout=min(0.2, left),
+                                    return_when=FIRST_COMPLETED)
+            for f in done:
+                remaining.discard(f)
+                collect_source(f)
+        cancelled = cancel_event is not None and cancel_event.is_set()
+        for f in remaining:
+            if not cancelled:
+                errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
             f.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
-        if cancel_event is not None and cancel_event.is_set():
+        if cancelled:
             out.append({"track": t, "chosen": None, "candidates": [], "error": "已取消"})
             continue
         if not candidates:
@@ -1279,6 +1299,8 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
             cleanup_dir(idx)
 
     def dispatch_downloads():
+        if not connected:
+            return
         while pending_download and len(download_futs) < download_workers:
             idx, info = pending_download.popleft()
             if idx in terminal:
@@ -1289,16 +1311,21 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
                 mark_terminal(idx, "failed", {
                     "type": "track_error", "index": idx, "total": total,
                     "error": "已取消", "text": f"失败：{label_for(idx)} — 已取消"})
+                if not connected:
+                    return
                 continue
             deadlines[idx] = time.time() + download_timeout
             send({"type": "track_downloading", "index": idx, "total": total,
                   "text": f"[{idx + 1:02d}/{total}] 正在下载：{label_for(idx)}"})
             if not connected:
+                cleanup_dir(idx)
                 return
             fut = download_pool.submit(download_job, idx, info)
             download_futs[fut] = idx
 
     def dispatch_search():
+        if not connected:
+            return
         while (pending_search and len(search_futs) < search_workers and
                len(search_futs) + len(download_futs) + len(pending_download) < max_download_backlog):
             idx = pending_search.popleft()
@@ -1310,6 +1337,8 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
                 mark_terminal(idx, "skipped", {
                     "type": "track_skipped", "index": idx, "total": total,
                     "error": "歌名为空，跳过", "text": f"跳过：{label} — 歌名为空"})
+                if not connected:
+                    return
                 continue
             with dir_lock:
                 task_dirs[idx] = os.path.join(run_root, f"task_{idx + 1:04d}")
@@ -1318,6 +1347,7 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
             send({"type": "track_start", "index": idx, "total": total, "track": t,
                   "status": "searching", "text": f"[{idx + 1:02d}/{total}] 正在搜索：{label}"})
             if not connected:
+                cleanup_dir(idx)
                 return
             fut = search_pool.submit(search_job, idx)
             search_futs[fut] = idx
@@ -1344,6 +1374,9 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
               "singers": getattr(song, "singers", ""),
               "ext": getattr(song, "ext", ""), "file_size": getattr(song, "file_size", ""),
               "text": f"[{idx + 1:02d}/{total}] 已匹配：{getattr(song, 'song_name', '')} — {getattr(song, 'singers', '')}"})
+        if not connected:
+            cleanup_dir(idx)
+            return
         if task_cancel[idx].is_set():
             mark_terminal(idx, "failed", {
                 "type": "track_error", "index": idx, "total": total, "error": "已取消",
@@ -1361,6 +1394,7 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
         except Exception as exc:
             result = {"ok": False, "error": f"任务异常：{type(exc).__name__}: {exc}"}
         if idx in terminal:
+            cleanup_dir(idx)
             return
         if result.get("ok") and result.get("saved"):
             mark_terminal(idx, "ok", {
@@ -1376,29 +1410,32 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
         now = time.time()
         for fut, idx in list(search_futs.items()):
             if idx in terminal:
-                search_futs.pop(fut, None)
+                deadlines.pop(idx, None)
                 continue
             if deadlines.get(idx, 0) and now >= deadlines[idx]:
-                search_futs.pop(fut, None)
+                deadlines.pop(idx, None)
                 task_cancel[idx].set()
                 fut.cancel()
                 mark_terminal(idx, "failed", {
                     "type": "track_error", "index": idx, "total": total,
                     "error": f"搜索超时（{int(search_timeout)} 秒）",
                     "text": f"[{idx + 1:02d}/{total}] 搜索超时：{label_for(idx)}"})
+                if not connected:
+                    return
         for fut, idx in list(download_futs.items()):
             if idx in terminal:
-                download_futs.pop(fut, None)
-                cleanup_dir(idx)
+                deadlines.pop(idx, None)
                 continue
             if deadlines.get(idx, 0) and now >= deadlines[idx]:
-                download_futs.pop(fut, None)
+                deadlines.pop(idx, None)
                 task_cancel[idx].set()
                 fut.cancel()
                 mark_terminal(idx, "failed", {
                     "type": "track_error", "index": idx, "total": total,
                     "error": f"下载超时（{int(download_timeout)} 秒）",
                     "text": f"[{idx + 1:02d}/{total}] 下载超时：{label_for(idx)}"})
+                if not connected:
+                    return
 
     search_pool = ThreadPoolExecutor(max_workers=search_workers, thread_name_prefix="playlist-search")
     download_pool = ThreadPoolExecutor(max_workers=download_workers, thread_name_prefix="playlist-download")
@@ -1419,6 +1456,8 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
             if not connected:
                 break
             expire_deadlines()
+            if not connected:
+                break
             if not search_futs and not download_futs and not pending_download and not pending_search:
                 break
             active = list(search_futs) + list(download_futs)
@@ -1441,10 +1480,20 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
         if not connected:
             for ev in task_cancel.values():
                 ev.set()
-            for fut in list(search_futs) + list(download_futs):
+            active = list(search_futs) + list(download_futs)
+            for fut in active:
                 fut.cancel()
             for idx in list(pending_search) + [i for i, _ in pending_download]:
                 cleanup_dir(idx)
+            # 给协作取消一个有限的收尾窗口；仍在执行的请求由请求超时兜底。
+            if active:
+                done, _ = _futures_wait(active, timeout=5.0)
+                for fut in done:
+                    idx = search_futs.pop(fut, None)
+                    if idx is None:
+                        idx = download_futs.pop(fut, None)
+                    if idx is not None:
+                        cleanup_dir(idx)
             search_futs.clear()
             download_futs.clear()
         search_pool.shutdown(wait=False, cancel_futures=True)
@@ -1465,6 +1514,11 @@ def _playlist_download_one(track_info, progress=None, task_root=None, cancel_eve
     for rank, cand in enumerate(track_info.get('candidates') or [chosen]):
         if cancel_event is not None and cancel_event.is_set():
             return {"ok": False, "saved": None, "error": "已取消"}
+        if rank > 0 and stage_callback:
+            try:
+                stage_callback("retry")
+            except Exception:  # noqa: BLE001
+                pass
         song = cand.get('song') if isinstance(cand, dict) else cand
         if song is None:
             continue
@@ -2196,15 +2250,23 @@ class Handler(BaseHTTPRequestHandler):
                 events.put({"type": "log", "index": idx, "total": total,
                             "text": f"[{idx + 1:02d}/{total}] {label_for(idx)}：{msg}"})
             def on_stage(stage):
-                if stage == "processing" and not cancel_event.is_set():
+                if cancel_event.is_set():
+                    return
+                if stage == "processing":
                     events.put({"type": "track_processing", "index": idx, "total": total,
                                 "text": f"[{idx + 1:02d}/{total}] 正在后处理：{label_for(idx)}"})
+                elif stage == "retry":
+                    events.put({"type": "track_retry", "index": idx, "total": total,
+                                "text": f"[{idx + 1:02d}/{total}] 换源重试：{label_for(idx)}"})
             return _playlist_download_one(info, progress=on_log, task_root=task_dir,
                                           cancel_event=cancel_event, stage_callback=on_stage)
 
+        # 单曲搜索内部到 PLAYLIST_TRACK_TIMEOUT 会带着部分候选返回，主调度多留 2 秒余量
         _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
                                PLAYLIST_SEARCH_WORKERS, PLAYLIST_DOWNLOAD_WORKERS,
-                               PLAYLIST_DOWNLOAD_QUEUE)
+                               PLAYLIST_DOWNLOAD_QUEUE,
+                               search_timeout=PLAYLIST_TRACK_TIMEOUT + 2.0,
+                               download_timeout=PLAYLIST_DOWNLOAD_TIMEOUT)
 
     def _download(self, body):
         if not MUSICDL_AVAILABLE:
