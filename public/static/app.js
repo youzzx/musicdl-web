@@ -712,13 +712,46 @@
     renderHistory();
   });
 
-  document.querySelectorAll('[data-quick]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      keyword.value = btn.dataset.quick;
-      keywordClear.hidden = false;
-      doSearch();
+  const QUICK_POOL = [
+    '周杰伦', '陈奕迅', '王菲', '方大同', '陶喆', '孙燕姿',
+    '林俊杰', '蔡健雅', '张国荣', '邓丽君', '李宗盛', '五月天',
+    '万能青年旅店', '草东没有派对', '告五人', '新裤子', '伍佰', '许巍',
+    '坂本龙一', '久石让', '肖邦', '德彪西', '巴赫', 'Max Richter',
+    'Hans Zimmer', '宇多田光', '米津玄师', 'RADWIMPS', 'Daft Punk', 'Nujabes',
+    'Norah Jones', 'Miles Davis', 'Bill Evans', 'Radiohead', 'Coldplay', 'Tame Impala',
+  ];
+  const quickLinksEl = $('quickLinks');
+  function pickRandomQuick(count = 3) {
+    const arr = [...QUICK_POOL];
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr.slice(0, count);
+  }
+  function renderQuickLinks() {
+    if (!quickLinksEl) return;
+    quickLinksEl.innerHTML = '';
+    pickRandomQuick(3).forEach((name) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-outline btn-sm';
+      btn.textContent = name;
+      btn.addEventListener('click', () => {
+        keyword.value = name;
+        keywordClear.hidden = false;
+        doSearch();
+      });
+      quickLinksEl.appendChild(btn);
     });
-  });
+    const reroll = document.createElement('button');
+    reroll.type = 'button';
+    reroll.className = 'btn-link';
+    reroll.textContent = '换一组';
+    reroll.addEventListener('click', renderQuickLinks);
+    quickLinksEl.appendChild(reroll);
+  }
+  renderQuickLinks();
 
   /* ---------- Search & Streaming Console ---------- */
   const searchBtn = $('searchBtn');

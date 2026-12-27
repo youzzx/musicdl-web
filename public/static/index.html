@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>MusicDL</title>
   <meta name="description" content="多平台音乐搜索、试听、歌单批量下载与歌词翻译工具" />
-  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg" />
-  <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png" />
-  <link rel="apple-touch-icon" href="/static/avatar.png" />
+  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg?v=3" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png?v=3" />
+  <link rel="apple-touch-icon" href="/static/avatar.png?v=3" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -28,7 +28,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#search" data-view-link="search">
-        <img class="brand-logo" src="/static/avatar.svg" alt="MusicDL" referrerPolicy="no-referrer" />
+        <img class="brand-logo" src="/static/avatar.svg?v=3" alt="MusicDL" referrerPolicy="no-referrer" />
         <span class="brand-name">MusicDL</span>
       </a>
 
@@ -159,11 +159,7 @@
             </svg>
             <p class="empty-title">输入关键词开始搜索</p>
             <p class="empty-sub">支持同时检索多个音乐来源，在线试听或批量下载到本地</p>
-            <div class="quick-links">
-              <button class="btn btn-outline btn-sm" type="button" data-quick="周杰伦">周杰伦</button>
-              <button class="btn btn-outline btn-sm" type="button" data-quick="Daft Punk">Daft Punk</button>
-              <button class="btn btn-outline btn-sm" type="button" data-quick="坂本龙一">坂本龙一</button>
-            </div>
+            <div class="quick-links" id="quickLinks"></div>
           </div>
         </div>
       </div>
