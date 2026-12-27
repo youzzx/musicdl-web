@@ -1,6 +1,6 @@
-# MusicDL Web 2.2.0 — Python 后端 + Node 版 WebUI 静态页
+# MusicDL Web 2.3.0 — Python 后端 + Node 版 WebUI 静态页
 # 构建（在 musicdl-web/backend 目录下）：
-#   docker build -t musicdl-web:2.2 .
+#   docker build -t musicdl-web:2.3 .
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \

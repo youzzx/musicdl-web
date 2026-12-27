@@ -27,11 +27,8 @@
   const HISTORY_KEY = 'musicdl.webui.history';
   const DEFAULT_SOURCES = [
     'QQMusicClient',
-    'NeteaseMusicClient',
     'KugouMusicClient',
-    'ITunesMusicClient',
-    'DeezerMusicClient',
-    'AudiusMusicClient',
+    'NeteaseMusicClient',
   ];
   const LOSSLESS_EXTS = new Set(['FLAC', 'WAV', 'ALAC', 'APE', 'WV', 'TTA', 'DSF', 'DFF']);
   const MAX_HISTORY = 10;
@@ -63,13 +60,14 @@
   };
 
   const LOSSY_EXTS = new Set(['M4A', 'AAC', 'OGG', 'OPUS', 'WMA']);
-  // Only extension is available in search results; rank lossless before lossy, then size.
+  // Only extension is available in search results; rank FLAC before other lossless, then lossy, then size.
   const qualityRank = (r) => {
     const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
-    if (LOSSLESS_EXTS.has(ext)) return 0;
-    if (LOSSY_EXTS.has(ext)) return 1;
-    if (ext === 'MP3') return 2;
-    return 3;
+    if (ext === 'FLAC') return 0;
+    if (LOSSLESS_EXTS.has(ext)) return 1;
+    if (LOSSY_EXTS.has(ext)) return 2;
+    if (ext === 'MP3') return 3;
+    return 4;
   };
 
   const fmtSize = (s) => {
@@ -284,7 +282,7 @@
   const VALID_THEMES = new Set(['paper', 'dark']);
 
   const settings = Object.assign(
-    { theme: 'paper', themeVersion: 6, url: '', blur: 0, brightness: 40, opacity: 0.96, volume: 0.7, muted: false },
+    { theme: 'paper', themeVersion: 6, url: '', blur: 0, brightness: 40, opacity: 0.96, volume: 0.7, muted: false, sources: null },
     (() => { try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch { return {}; } })(),
   );
   if (settings.themeVersion !== 6 || !VALID_THEMES.has(settings.theme)) {
@@ -700,6 +698,12 @@
     selectedSourcesHint.textContent = names.length ? `已选来源：${names.join(' · ')}` : '未选择来源';
   }
 
+  // 记住用户选过的来源；空数组也保存，这样清空后下次不会又跳回默认三项。
+  function persistSourceSelection() {
+    settings.sources = allNames().filter((n) => selectedSources.has(n));
+    saveSettings();
+  }
+
   function toggleSource(open) {
     sourceOpen = open;
     sourcePopover.classList.toggle('open', open);
@@ -749,6 +753,7 @@
         if (cb.checked) selectedSources.add(name);
         else selectedSources.delete(name);
         updateSourceSummary();
+        persistSourceSelection();
       });
       sourceList.appendChild(row);
     });
@@ -759,11 +764,13 @@
     filteredSources().forEach((n) => { if (!(n in UNAVAILABLE)) selectedSources.add(n); });
     renderSources();
     updateSourceSummary();
+    persistSourceSelection();
   });
   sourcesNone.addEventListener('click', () => {
     filteredSources().forEach((n) => selectedSources.delete(n));
     renderSources();
     updateSourceSummary();
+    persistSourceSelection();
   });
 
   async function loadSources(keepSelection = false) {
@@ -776,7 +783,11 @@
       Object.keys(UNAVAILABLE).forEach((k) => delete UNAVAILABLE[k]);
       Object.assign(UNAVAILABLE, data.unavailable || {});
       if (!keepSelection) {
-        DEFAULT_SOURCES.filter((s) => ALL_SOURCES.includes(s)).forEach((s) => selectedSources.add(s));
+        selectedSources.clear();
+        const saved = Array.isArray(settings.sources) ? settings.sources : null;
+        (saved || DEFAULT_SOURCES)
+          .filter((s) => ALL_SOURCES.includes(s))
+          .forEach((s) => selectedSources.add(s));
       } else {
         for (const s of [...selectedSources]) {
           if (!ALL_SOURCES.includes(s)) selectedSources.delete(s);

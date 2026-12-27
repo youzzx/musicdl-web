@@ -357,5 +357,74 @@ class PlaylistPipelineTests(unittest.TestCase):
             server.OUTPUT_DIR = old
 
 
+class PlaylistQualityTests(unittest.TestCase):
+    def test_pick_best_prefers_flac(self):
+        wanted = {"title": "晴天", "artists": ["周杰伦"]}
+        base = {"song_name": "晴天", "singers": "周杰伦"}
+        candidates = [
+            dict(base, ext="wav", file_size="120 MB"),
+            dict(base, ext="flac", file_size="30 MB"),
+            dict(base, ext="mp3", file_size="10 MB"),
+        ]
+        best, _ = server.playlist.pick_best(candidates, wanted)
+        self.assertEqual(best["ext"], "flac")
+
+
+class QqOfficialTests(unittest.TestCase):
+    def test_official_cookie_only_when_enabled_and_present(self):
+        creds = {"sources": {"QQMusicClient": "plain"}, "quark": "",
+                 "qq_official": {"enabled": True, "cookie": "vip"}}
+        cfg = server._source_cfg("QQMusicClient", creds, qq_official=True)
+        self.assertEqual(cfg["default_search_cookies"], "vip")
+        off = dict(creds, qq_official={"enabled": False, "cookie": "vip"})
+        self.assertEqual(
+            server._source_cfg("QQMusicClient", off, qq_official=True)["default_search_cookies"],
+            "plain")
+        nocookie = dict(creds, qq_official={"enabled": True, "cookie": ""})
+        self.assertEqual(
+            server._source_cfg("QQMusicClient", nocookie, qq_official=True)["default_search_cookies"],
+            "plain")
+        other = server._source_cfg("KugouMusicClient", creds, qq_official=True)
+        self.assertNotIn("default_search_cookies", other)
+
+    def test_search_falls_back_when_official_returns_empty(self):
+        class Client:
+            def __init__(self, official):
+                self.official = official
+
+        calls = []
+
+        def fake_get_client(sources, work_dir=None, qq_official=None):
+            calls.append((sources, qq_official))
+            return Client(qq_official)
+
+        def fake_search(client, source, keyword):
+            return [] if client.official else [object()]
+
+        with mock.patch.object(server, "qq_official_active", return_value=True), \
+                mock.patch.object(server, "get_client", side_effect=fake_get_client), \
+                mock.patch.object(server, "_search_one_source", side_effect=fake_search):
+            songs = server._search_source_with_fallback(
+                Client(True), "QQMusicClient", "kw")
+        self.assertEqual(len(songs), 1)
+        self.assertEqual(calls, [(["QQMusicClient"], False)])
+
+    def test_download_falls_back_when_official_fails(self):
+        class Client:
+            def __init__(self, official):
+                self.official = official
+
+            def download(self, song_infos=None):
+                return [] if self.official else song_infos
+
+        song = types.SimpleNamespace(source="QQMusicClient")
+        with mock.patch.object(server, "qq_official_active", return_value=True), \
+                mock.patch.object(server, "get_client", return_value=Client(False)) as get_client:
+            downloaded, used = server._download_song(song, client=Client(True))
+        self.assertEqual(downloaded, [song])
+        self.assertFalse(used.official)
+        self.assertEqual(get_client.call_args.kwargs.get("qq_official"), False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -136,6 +136,13 @@ def load_credentials():
     return {"quark": "", "sources": {}, "qq_official": {"enabled": False, "cookie": ""}}
 
 
+def qq_official_active(creds=None):
+    """QQ 官方解析真正可用：开关打开且填了会员 Cookie。"""
+    creds = creds if creds is not None else load_credentials()
+    oq = creds.get("qq_official") or {}
+    return bool(oq.get("enabled") and oq.get("cookie"))
+
+
 def save_credentials(obj):
     """合并保存凭证（缺省字段保留旧值，clear=True 清空），并让探测与客户端缓存失效。"""
     global _UNAVAILABLE_CACHE
@@ -175,11 +182,17 @@ def save_credentials(obj):
     return data
 
 
-def _source_cfg(source, creds=None, work_dir=None):
-    """构造单个来源的 init cfg：work_dir + 用户填写的凭证。"""
+def _source_cfg(source, creds=None, work_dir=None, qq_official=False):
+    """构造单个来源的 init cfg：work_dir + 用户填写的凭证。
+
+    qq_official=True 且开关+cookie 都具备时，QQMusicClient 改用会员 Cookie：
+    musicdl 检测到 Cookie 就走官方 vkey 接口，不再回退第三方解析。
+    """
     creds = creds if creds is not None else load_credentials()
     cfg = {"work_dir": work_dir or OUTPUT_DIR}
     ck = (creds.get("sources") or {}).get(source)
+    if source == "QQMusicClient" and qq_official and qq_official_active(creds):
+        ck = (creds.get("qq_official") or {}).get("cookie")
     if ck:
         cfg["default_search_cookies"] = ck
         cfg["default_download_cookies"] = ck
@@ -1013,21 +1026,57 @@ def _cache_song(source, song):
     return rid
 
 
-def get_client(sources, work_dir=None):
+def get_client(sources, work_dir=None, qq_official=None):
     """每次创建独立客户端。
 
     musicdl 的来源客户端会在请求时重建 session/audio_link_tester，且
     search/download 自带线程池；共享缓存实例在并发下会互相覆盖状态，
     因此不再复用缓存，歌单任务再额外传入独立 work_dir。
+    qq_official=None 表示跟随用户设置：开启且有会员 Cookie 时优先官方解析。
     """
     creds = load_credentials()
-    cfg = {s: _source_cfg(s, creds, work_dir=work_dir) for s in sources}
+    if qq_official is None:
+        qq_official = qq_official_active(creds)
+    cfg = {s: _source_cfg(s, creds, work_dir=work_dir, qq_official=qq_official) for s in sources}
     kwargs = {"music_sources": list(sources), "init_music_clients_cfg": cfg}
     if work_dir:
         # 请求级超时，避免单首卡死请求长期占用工作线程
         timeout = (10, max(30, min(PLAYLIST_TRACK_TIMEOUT, 180)))
         kwargs["requests_overrides"] = {s: {"timeout": timeout} for s in sources}
     return _musicdl.MusicClient(**kwargs)
+
+
+def _search_source_with_fallback(client, source, keyword, work_dir=None):
+    """官方 QQ 解析报错或无结果时，改用默认解析再搜一次。"""
+    official = source == "QQMusicClient" and qq_official_active()
+    try:
+        songs = _search_one_source(client, source, keyword) or []
+    except Exception:
+        if not official:
+            raise
+        songs = []
+    if songs or not official:
+        return songs
+    fallback = get_client([source], work_dir=work_dir, qq_official=False)
+    return _search_one_source(fallback, source, keyword) or []
+
+
+def _download_song(song, client=None, work_dir=None):
+    """下载一首歌；官方 QQ 解析失败时回退默认解析，返回 (下载结果, 实际客户端)。"""
+    source = getattr(song, "source", "") or "QQMusicClient"
+    if client is None:
+        client = get_client([source], work_dir=work_dir)
+    official = source == "QQMusicClient" and qq_official_active()
+    try:
+        downloaded = client.download(song_infos=[song]) or []
+    except Exception:
+        if not official:
+            raise
+        downloaded = []
+    if downloaded or not official:
+        return downloaded, client
+    fallback = get_client([source], work_dir=work_dir, qq_official=False)
+    return (fallback.download(song_infos=[song]) or []), fallback
 
 
 def _is_previewable(song):
@@ -1152,6 +1201,14 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
                                 return src, [], "已取消"
                         else:
                             time.sleep(1.0)
+                if src == "QQMusicClient" and qq_official_active():
+                    try:
+                        client = get_client([src], work_dir=task_dir, qq_official=False)
+                        songs = _search_one_source(client, src, keyword) or []
+                        if songs:
+                            return src, songs, None
+                    except Exception as exc:
+                        last_err = last_err or f"{src}: {type(exc).__name__}: {exc}"
                 return src, [], last_err
             except Exception as exc:
                 return src, [], f"{src}: {type(exc).__name__}: {exc}"
@@ -1525,8 +1582,7 @@ def _playlist_download_one(track_info, progress=None, task_root=None, cancel_eve
         if song is None:
             continue
         try:
-            client = get_client([getattr(song, 'source') or 'QQMusicClient'], work_dir=task_root)
-            downloaded = client.download(song_infos=[song])
+            downloaded, client = _download_song(song, work_dir=task_root)
         except Exception as exc:
             last_err = f"下载异常：{type(exc).__name__}: {exc}"
             continue
@@ -1924,7 +1980,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if dl_valid:
                 client = get_client(dl_valid)
-                raw = client.search(keyword=keyword)   # dict[source -> list[SongInfo]]
+                raw = client.search(keyword=keyword) or {}   # dict[source -> list[SongInfo]]
+                if ("QQMusicClient" in dl_valid and qq_official_active()
+                        and not raw.get("QQMusicClient")):
+                    try:
+                        fallback = get_client(["QQMusicClient"], qq_official=False)
+                        raw["QQMusicClient"] = _search_one_source(
+                            fallback, "QQMusicClient", keyword) or []
+                    except Exception:  # noqa: BLE001
+                        raw["QQMusicClient"] = []
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"搜索异常：{type(exc).__name__}: {exc}"})
             return
@@ -1993,7 +2057,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if src in EXTRA_SOURCES:
                     return src, (SOULSEEK.search(keyword) or []), time.time() - st, None
-                return src, (_search_one_source(client, src, keyword) or []), time.time() - st, None
+                return src, (_search_source_with_fallback(client, src, keyword) or []), time.time() - st, None
             except Exception as exc:  # noqa: BLE001
                 return src, None, time.time() - st, f"{type(exc).__name__}: {exc}"
 
@@ -2285,8 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(song, "source", "") == "Soulseek":
                 downloaded = _soulseek_download(song)
             else:
-                client = get_client([song.source])
-                downloaded = client.download(song_infos=[song])
+                downloaded, client = _download_song(song)
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"下载异常：{type(exc).__name__}: {exc}"})
             return
@@ -2356,7 +2419,7 @@ class Handler(BaseHTTPRequestHandler):
                             box["state"] = state
                         box["result"] = SOULSEEK.download(song, progress=cb)
                     else:
-                        box["result"] = client.download(song_infos=[song])
+                        box["result"], box["client"] = _download_song(song, client=client)
                 except Exception as exc:  # noqa: BLE001
                     box["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -2385,6 +2448,7 @@ class Handler(BaseHTTPRequestHandler):
             if "error" in box:
                 emit({"type": "fatal", "error": f"下载失败：{box['error']}"})
                 return
+            client = box.get("client", client)
 
             if is_soulseek:
                 song.save_path = box.get("result")

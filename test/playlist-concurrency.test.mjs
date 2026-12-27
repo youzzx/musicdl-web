@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { envInt, readPlaylistConcurrency, runPlaylistPipeline } from '../lib/playlist-pipeline.js';
 import { chooseUniqueDest } from '../lib/output-path.js';
+import { pickBest } from '../lib/playlist.js';
 
 const root = new URL('../', import.meta.url);
 
@@ -380,6 +381,29 @@ test('both frontend copies remain byte-identical', () => {
   for (const name of ['app.js', 'playlist-state.js', 'style.css', 'index.html']) {
     assert.equal(sha256(`public/static/${name}`), sha256(`backend/static/${name}`), name);
   }
+});
+
+test('default sources are QQ/Kugou/Netease and user selection is persisted', () => {
+  const src = fs.readFileSync(new URL('public/static/app.js', root), 'utf8');
+  const def = src.match(/const DEFAULT_SOURCES = \[([\s\S]*?)\];/);
+  assert.ok(def, 'DEFAULT_SOURCES block');
+  const names = def[1].match(/[A-Za-z]+MusicClient/g);
+  assert.deepEqual(names, ['QQMusicClient', 'KugouMusicClient', 'NeteaseMusicClient']);
+  assert.equal((src.match(/persistSourceSelection\(\);/g) || []).length, 3);
+  assert.match(src, /function persistSourceSelection\(\) \{\s*settings\.sources = /);
+  assert.match(src, /Array\.isArray\(settings\.sources\) \? settings\.sources : null/);
+});
+
+test('pickBest prefers FLAC over other lossless and lossy for the same match', () => {
+  const wanted = { title: '晴天', artists: ['周杰伦'] };
+  const base = { song_name: '晴天', singers: '周杰伦' };
+  const [best] = pickBest([
+    { ...base, ext: 'wav', file_size: '120 MB' },
+    { ...base, ext: 'flac', file_size: '30 MB' },
+    { ...base, ext: 'mp3', file_size: '10 MB' },
+    { ...base, ext: 'ogg', file_size: '12 MB' },
+  ], wanted);
+  assert.equal(best.ext, 'flac');
 });
 
 test('same-name output files do not overwrite each other', () => {

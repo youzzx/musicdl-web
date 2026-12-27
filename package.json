@@ -1,6 +1,6 @@
 {
   "name": "musicdl-web",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "MusicDL Web — Node.js Express server serving the MusicDL web UI and API",

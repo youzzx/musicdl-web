@@ -18,7 +18,8 @@ Node 启动时如果找不到 Python 后端，会回退到内置的 6 个 Node �
 ## 功能
 
 - 多平台搜索、在线试听、音量控制、进度拖动
-- 下载支持 NDJSON 进度与日志；Node 模式下载落本机，独立 Python 模式落 `MUSICDL_OUTPUT`
+- 默认来源为 QQ 音乐、酷狗音乐、网易云音乐；来源选择会自动保存在浏览器，下次打开继续使用上次的选择
+- 下载支持 NDJSON 进度与日志；Node 模式下载落本机，独立 Python 模式落 `MUSICDL_OUTPUT`；搜索结果与歌单自动选源优先 FLAC
 - 歌单解析与批量下载：QQ 音乐、网易云音乐、酷狗音乐歌单，以及 TXT 歌单
 - 重复文件提示：Node 版按文件名和标题段判断，默认跳过重复项；Python 版另外支持按 ISRC 查重
 - QQ 音乐官方解析（可选）：配置会员 Cookie 后走官方接口，失败自动回退普通解析
@@ -86,12 +87,12 @@ npm run test:python
 ### Node 网关镜像
 
 ```bash
-docker build -t musicdl-web:2.2-node .
+docker build -t musicdl-web:2.3-node .
 docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
   -e MUSICDL_REMOTE=http://your-musicdl-host:3000 \
   -v "$PWD/downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.2-node
+  musicdl-web:2.3-node
 ```
 
 或 `docker compose up -d`。
@@ -102,11 +103,11 @@ docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
 
 ```bash
 cd backend
-docker build -t musicdl-web:2.2-node .
+docker build -t musicdl-web:2.3 .
 docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
   -v "$PWD/../downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.2
+  musicdl-web:2.3
 ```
 
 镜像内服务监听 `0.0.0.0:3000`（容器内已设置 `MUSICDL_PORT=3000`），包含 `ffmpeg` 和 `musicdl==2.14.2`。
@@ -182,7 +183,7 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 - 项目不存储、不传播音乐文件；搜索与下载依赖第三方音乐平台接口，部分来源可能变慢或失效。
 - 下载后的后处理会写入标签、封面和歌词，并非只保留原始音频。
 - Node 模式优先使用内置 Python 后端执行搜索/解析；下载器、歌单下载流程与部分配置仍由 Node 实现。两种模式的来源数量与功能因此不同，以 `/api/health`、`/api/sources` 实际返回为准。
-- 版本 `2.2.0` 的歌单并发优化点在本地标签 `pre-playlist-concurrency`（基线提交 `b7387a5`）之后；回滚到优化前可执行 `git switch --detach pre-playlist-concurrency`。
+- 版本 `2.3.0` 的歌单并发优化点在本地标签 `pre-playlist-concurrency`（基线提交 `b7387a5`）之后；回滚到优化前可执行 `git switch --detach pre-playlist-concurrency`。
 - Python 并发说明：`MusicClient` 的 session/audio_link_tester 会按请求重建，不能共享缓存实例，因此 `get_client` 改为每次创建独立客户端；歌单任务使用 `.temp/playlist/<run>/task_<index>` 独立目录，`_flatten_output`/`_tidy_output` 只处理当前任务目录，最终文件名在锁内选名后移动，避免覆盖。超时由请求级超时与协作取消共同处理，`Future.cancel()` 只取消未开始任务；客户端断开后停止派发新任务并等待正在运行任务（最多 5 秒）清理临时目录。
 - Node 与 Python 的单曲搜索到超时都会带着已返回的候选继续匹配；主调度在单曲超时后先记失败，但保留工作槽位直到实际 worker 退出，避免真实并发超过配置上限。Node 下载后的 `track_processing` 目前只是事件状态，不存在 Python 版那样的刮削/标签后处理。
 

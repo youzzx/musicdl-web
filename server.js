@@ -822,7 +822,10 @@ app.post('/api/search', async (req, res) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
       try {
-        const songs = await searchBySource(src, keyword, creds, { signal: controller.signal });
+        const songs = await searchBySource(src, keyword, creds, {
+          qqOfficial: creds.qq_official.enabled,
+          signal: controller.signal,
+        });
         for (const song of songs) {
           results.push(serializeSong(song, cacheSong(src, song)));
         }

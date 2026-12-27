@@ -391,11 +391,12 @@ def pick_best(candidates, wanted, limit=3):
     def quality(c):
         ext = str(c.get("ext") or "").lower().lstrip(".")
         return (1 if ext in LOSSLESS_EXTS else 0,
+                1 if ext == "flac" else 0,
                 1 if QUALITY_HINT.search(str(c.get("quality") or "")) else 0,
                 _size_bytes(c.get("file_size")))
 
     # 先按匹配度分档：只有分数落在最高分 ±0.25 的候选才算「命中目标」，
-    # 在这些命中项里再按音质（无损优先、文件大小大的优先）排序。
+    # 在这些命中项里再按音质（无损优先、FLAC 优先、文件大小大的优先）排序。
     # 这样不会为了挑更大文件而把普通版换成 Live 版、或换成歌手不对的版本。
     top_score = scored[0][0]
     short = [c for s, c in scored if s >= top_score - 0.25]
