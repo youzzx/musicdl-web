@@ -11,6 +11,8 @@ import * as translator from './lib/translator.js';
 import { REGISTERED_SOURCES, searchBySource } from './lib/sources.js';
 import { getRemoteBase, isRemoteEnabled, proxyBinary, proxyNdjson, remoteRequest, setRemoteBase } from './lib/remote.js';
 import { startLocalBackend } from './lib/backend.js';
+import { runPlaylistPipeline, readPlaylistConcurrency } from './lib/playlist-pipeline.js';
+import { chooseUniqueDest } from './lib/output-path.js';
 
 const SAFE_REDIRECTS = 5;
 const ACTIVE_DOWNLOADS = new Set();
@@ -108,6 +110,7 @@ const HOST = process.env.MUSICDL_HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || process.env.MUSICDL_PORT || 3000);
 const SEARCH_TIMEOUT_MS = Number(process.env.MUSICDL_SEARCH_TIMEOUT || 120) * 1000;
 const PLAYLIST_TRACK_TIMEOUT_MS = Number(process.env.MUSICDL_PLAYLIST_TRACK_TIMEOUT || 180) * 1000;
+const PLAYLIST_DOWNLOAD_TIMEOUT_MS = Math.max(PLAYLIST_TRACK_TIMEOUT_MS, 600000);
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
 
 const CREDENTIALS_FILE = path.join(CACHE_DIR, 'credentials.json');
@@ -417,34 +420,29 @@ async function readBodyLimited(body, limit) {
 // ---------------------------------------------------------------------------
 // Audio download helper (safe filename, bounded path, streaming progress)
 // ---------------------------------------------------------------------------
-async function downloadSongToDisk(song, onProgress, externalSignal) {
+async function downloadSongToDisk(song, onProgress, externalSignal, options = {}) {
   if (!isPreviewable(song)) {
     throw new Error('该来源暂不支持在 Node.js 环境直接下载（缺少直链音频地址）');
   }
-  const key = downloadKey(song);
-  if (ACTIVE_DOWNLOADS.has(key)) {
+  const key = options.allowSameSong ? null : downloadKey(song);
+  if (key && ACTIVE_DOWNLOADS.has(key)) {
     const err = new Error('同一首歌正在下载中，请稍候');
     err.status = 409;
     throw err;
   }
-  ACTIVE_DOWNLOADS.add(key);
+  if (key) ACTIVE_DOWNLOADS.add(key);
   const title = safeFilename(song.song_name || 'unknown');
   const artist = safeFilename(song.singers || '');
   const rawExt = String(song.ext || 'mp3').replace(/^\./, '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const ext = `.${rawExt || 'mp3'}`;
   const base = artist ? `${title}_${artist}` : title;
-  let dest = path.join(OUTPUT_DIR, `${base}${ext}`);
-  let n = 1;
-  while (fs.existsSync(dest)) {
-    dest = path.join(OUTPUT_DIR, `${base} (${n})${ext}`);
-    n += 1;
+  const tempDir = options.tempDir ? path.resolve(options.tempDir) : OUTPUT_DIR;
+  if (!tempDir.startsWith(OUTPUT_DIR + path.sep) && tempDir !== OUTPUT_DIR) {
+    if (key) ACTIVE_DOWNLOADS.delete(key);
+    throw new Error('非法任务临时目录');
   }
-  const resolvedDest = path.resolve(dest);
-  if (!resolvedDest.startsWith(OUTPUT_DIR + path.sep)) {
-    ACTIVE_DOWNLOADS.delete(key);
-    throw new Error('非法输出路径');
-  }
-  const tmpDest = `${resolvedDest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.part`;
+  fs.mkdirSync(tempDir, { recursive: true });
+  const tmpDest = path.join(tempDir, `${base}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.part`);
 
   const headers = { 'User-Agent': 'Mozilla/5.0', ...(song.default_download_headers || {}) };
   const controller = new AbortController();
@@ -484,6 +482,8 @@ async function downloadSongToDisk(song, onProgress, externalSignal) {
       },
     });
     await pipeline(Readable.fromWeb(resp.body), progress, fs.createWriteStream(tmpDest));
+    // 选名与 rename 在同一个同步块完成，避免并发任务选中同一个最终文件名。
+    const resolvedDest = chooseUniqueDest(OUTPUT_DIR, base, ext);
     fs.renameSync(tmpDest, resolvedDest);
     created = true;
     return {
@@ -492,9 +492,8 @@ async function downloadSongToDisk(song, onProgress, externalSignal) {
       source: song.source,
     };
   } catch (err) {
-    const toRemove = created ? resolvedDest : tmpDest;
     try {
-      if (fs.existsSync(toRemove)) fs.unlinkSync(toRemove);
+      if (fs.existsSync(tmpDest)) fs.unlinkSync(tmpDest);
     } catch {
       // ignore cleanup errors
     }
@@ -502,7 +501,7 @@ async function downloadSongToDisk(song, onProgress, externalSignal) {
   } finally {
     clearTimeout(timeoutTimer);
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
-    ACTIVE_DOWNLOADS.delete(key);
+    if (key) ACTIVE_DOWNLOADS.delete(key);
   }
 }
 
@@ -1108,162 +1107,119 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     text: `歌单「${parsed.name}」共 ${tracks.length} 首；来源 ${sources.join(', ')}；QQ 官方解析：${official ? '开' : '关'}`,
   });
 
-  let ok = 0;
-  let failed = 0;
-  let skipped = 0;
-  let aborted = false;
-  const t0 = Date.now();
   const batchController = new AbortController();
   const onBatchClose = () => {
-    if (res.writableFinished) return;
-    aborted = true;
-    batchController.abort();
+    if (!res.writableFinished) batchController.abort();
   };
   res.on('close', onBatchClose);
+  const runRoot = path.join(OUTPUT_DIR, '.temp', 'playlist', crypto.randomBytes(8).toString('hex'));
 
-  for (let idx = 0; idx < tracks.length; idx += 1) {
-    if (aborted || res.destroyed || res.writableEnded) break;
-    const t = tracks[idx];
-    const label = t.raw_title || t.title || `第 ${idx + 1} 首`;
-    emit({ type: 'track_start', index: idx, total: tracks.length, track: t, text: label });
-    if (!String(t.title || '').trim()) {
-      emit({ type: 'track_skipped', index: idx, total: tracks.length, error: '歌名为空，跳过' });
-      skipped += 1;
-      continue;
-    }
-
+  async function searchWorker(idx, t, signal) {
     const keyword = `${t.title || ''} ${(t.artists || [])[0] || ''}`.trim();
     const candidates = [];
     const errors = [];
-    const deadline = Date.now() + PLAYLIST_TRACK_TIMEOUT_MS;
-    const trackController = new AbortController();
-    const onTrackClose = () => trackController.abort();
-    batchController.signal.addEventListener('abort', onTrackClose, { once: true });
-    const trackTimer = setTimeout(() => trackController.abort(), PLAYLIST_TRACK_TIMEOUT_MS);
-
-    await Promise.all(
-      sources.map(async (src) => {
-        if (trackController.signal.aborted) return;
-        try {
-          let songs;
-          if (isRemoteEnabled()) {
-            const r = await remoteRequest('/api/search', {
-              method: 'POST',
-              body: { keyword, sources: [src] },
-              signal: trackController.signal,
-            });
-            if (!r.ok) throw new Error(r.data?.error || `远端搜索失败：HTTP ${r.status}`);
-            songs = (r.data?.results || []).map((item) => ({
-              source: item.source,
-              song_name: item.song_name,
-              singers: item.singers,
-              album: item.album,
-              ext: item.ext,
-              file_size: item.file_size,
-              duration: item.duration,
-              cover_url: item.cover_url,
-              isrc: item.isrc,
-              protocol: 'HTTP',
-              download_url: `${getRemoteBase()}/api/stream?id=${encodeURIComponent(item.id)}`,
-              _remote: true,
-              _remoteId: item.id,
-            }));
-          } else {
-            songs = await searchBySource(src, keyword, creds, {
-              qqOfficial: official,
-              limit: 15,
-              signal: trackController.signal,
-            });
-          }
-          for (const song of songs) {
-            if (!isPreviewable(song)) continue;
-            candidates.push({
-              song,
-              song_name: song.song_name,
-              singers: song.singers,
-              album: song.album,
-              ext: song.ext,
-              file_size: song.file_size,
-              source: song.source,
-            });
-          }
-        } catch (err) {
-          errors.push(
-            trackController.signal.aborted
-              ? `${src}: 超时（${Math.round(PLAYLIST_TRACK_TIMEOUT_MS / 1000)} 秒未返回）`
-              : `${src}: ${err.message || err}`,
-          );
+    await Promise.all(sources.map(async (src) => {
+      if (signal.aborted) return;
+      try {
+        let songs;
+        if (isRemoteEnabled()) {
+          const r = await remoteRequest('/api/search', {
+            method: 'POST',
+            body: { keyword, sources: [src] },
+            signal,
+          });
+          if (!r.ok) throw new Error(r.data?.error || `远端搜索失败：HTTP ${r.status}`);
+          songs = (r.data?.results || []).map((item) => ({
+            source: item.source,
+            song_name: item.song_name,
+            singers: item.singers,
+            album: item.album,
+            ext: item.ext,
+            file_size: item.file_size,
+            duration: item.duration,
+            cover_url: item.cover_url,
+            isrc: item.isrc,
+            protocol: 'HTTP',
+            download_url: `${getRemoteBase()}/api/stream?id=${encodeURIComponent(item.id)}`,
+            _remote: true,
+            _remoteId: item.id,
+          }));
+        } else {
+          songs = await searchBySource(src, keyword, creds, {
+            qqOfficial: official,
+            limit: 15,
+            signal,
+          });
         }
-      }),
-    );
-    clearTimeout(trackTimer);
-    batchController.signal.removeEventListener('abort', onTrackClose);
-
+        for (const song of songs || []) {
+          if (!isPreviewable(song)) continue;
+          candidates.push({
+            song,
+            song_name: song.song_name,
+            singers: song.singers,
+            album: song.album,
+            ext: song.ext,
+            file_size: song.file_size,
+            source: song.source,
+          });
+        }
+      } catch (err) {
+        errors.push(signal.aborted ? `${src}: 超时` : `${src}: ${err.message || err}`);
+      }
+    }));
     const [best, ranked] = playlist.pickBest(candidates, t);
     if (!best) {
-      emit({
-        type: 'track_skipped',
-        index: idx,
-        total: tracks.length,
-        error: errors.join('；') || '未匹配到可用直链资源',
-      });
-      skipped += 1;
-      continue;
+      return { chosen: null, candidates: [], error: errors.join('；') || '未匹配到可用直链资源' };
     }
+    return { track: t, chosen: best, candidates: ranked.slice(0, 3), error: '' };
+  }
 
-    const chosenSong = best.song;
-    emit({
-      type: 'track_selected',
-      index: idx,
-      total: tracks.length,
-      source: chosenSong.source,
-      song_name: chosenSong.song_name,
-      singers: chosenSong.singers,
-      ext: chosenSong.ext,
-      file_size: chosenSong.file_size,
-      text: `命中：${chosenSong.song_name} — ${chosenSong.singers} [${chosenSong.source} ${chosenSong.ext} ${chosenSong.file_size}]`,
-    });
-
-    let saved = null;
+  async function downloadWorker(idx, info, signal, innerEmit) {
+    const t = tracks[idx];
+    const label = t.raw_title || t.title || `第 ${idx + 1} 首`;
+    const dir = path.join(runRoot, `task_${String(idx + 1).padStart(4, '0')}`);
+    fs.mkdirSync(dir, { recursive: true });
     let lastErr = '';
-    for (const cand of ranked.slice(0, 3)) {
-      if (aborted) break;
-      try {
-        saved = [await downloadSongToDisk(cand.song, null, batchController.signal)];
-        break;
-      } catch (err) {
-        lastErr = err.message || String(err);
+    try {
+      for (const cand of (info.candidates || [info.chosen]).slice(0, 3)) {
+        if (signal.aborted) return { ok: false, error: '已取消' };
+        try {
+          const item = await downloadSongToDisk(cand.song, null, signal, {
+            allowSameSong: true,
+            tempDir: dir,
+          });
+          if (signal.aborted) return { ok: false, error: '已取消' };
+          innerEmit({ type: 'track_processing', index: idx, total, text: `[${String(idx + 1).padStart(2, '0')}/${total}] 正在后处理：${label}` });
+          return { ok: true, saved: [item], error: '' };
+        } catch (err) {
+          lastErr = err.message || String(err);
+        }
       }
-    }
-    if (aborted) break;
-
-    if (saved) {
-      ok += 1;
-      emit({ type: 'track_done', index: idx, total: tracks.length, saved, text: `完成：${label}` });
-    } else {
-      failed += 1;
-      emit({
-        type: 'track_error',
-        index: idx,
-        total: tracks.length,
-        error: lastErr || '下载失败',
-        text: `失败：${label} — ${lastErr || '下载失败'}，已跳过`,
-      });
+      return { ok: false, saved: null, error: lastErr || '下载失败' };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      try { if (fs.existsSync(runRoot)) fs.rmdirSync(runRoot); } catch {}
     }
   }
 
-  res.off('close', onBatchClose);
-  if (aborted) return;
-  emit({
-    type: 'finished',
-    ok,
-    failed,
-    skipped,
-    total: tracks.length,
-    elapsed: Math.round((Date.now() - t0) / 10) / 100,
-    qq_official: official,
-  });
-  res.end();
+  try {
+    const concurrency = readPlaylistConcurrency();
+    await runPlaylistPipeline({
+      tracks,
+      emit: (evt) => emit(evt),
+      search: searchWorker,
+      download: downloadWorker,
+      searchWorkers: concurrency.searchWorkers,
+      downloadWorkers: concurrency.downloadWorkers,
+      downloadQueue: concurrency.downloadQueue,
+      searchTimeoutMs: PLAYLIST_TRACK_TIMEOUT_MS,
+      downloadTimeoutMs: PLAYLIST_DOWNLOAD_TIMEOUT_MS,
+      signal: batchController.signal,
+    });
+  } finally {
+    res.off('close', onBatchClose);
+    if (!res.writableEnded) res.end();
+  }
 });
 
 app.use((err, _req, res, _next) => {

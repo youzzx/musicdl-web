@@ -24,7 +24,9 @@ Node 启动时如果找不到 Python 后端，会回退到内置的 6 个 Node �
 - QQ 音乐官方解析（可选）：配置会员 Cookie 后走官方接口，失败自动回退普通解析
 - 独立 Python 版额外提供：音频真无损/转码检测、Soulseek 来源（需安装 `aioslsk` 并开启）、AI 歌词翻译
 
-**当前限制**：歌单批量下载按歌曲串行执行，每一首内部并行搜索多个来源；尚未实现多首歌同时搜索/下载。AI 翻译默认关闭，Soulseek 默认关闭，未配置夸克 Cookie 时相关来源不可用。
+- 歌单批量下载采用两阶段并发流水线：默认 **4 首并行搜索 + 3 首并行下载**，另允许最多 6 首等待下载；搜索完成并匹配成功后会立即进入下载队列，不等整张歌单搜索结束。Node 与独立 Python 后端使用同名配置项与相同默认值。
+
+**当前限制**：并发下载默认采用保守值（4/3/6），可由环境变量调整并做范围钳制；并发数过高可能触发来源限流。AI 翻译默认关闭，Soulseek 默认关闭，未配置夸克 Cookie 时相关来源不可用。
 
 ## 安装与运行
 
@@ -74,21 +76,22 @@ powershell -ExecutionPolicy Bypass -File scripts\run-local.ps1
 ```bash
 npm run lint
 npm test
+npm run test:python
 ```
 
-当前测试覆盖端点校验、上游 URL 安全校验、来源注册与重复检测辅助函数。
+测试覆盖端点校验、上游 URL 安全校验、来源注册、重复检测辅助函数，以及歌单流水线的并发上限、搜索/下载重叠、有界下载队列、换源单终态、断连停止派发、`finished` 计数守恒、同名文件不覆盖、两套前端状态映射一致与乱序索引更新。`npm run test:python` 需使用安装了 `backend/requirements.txt` 依赖的 Python 环境（本机可通过 `PYTHONPATH` 指向 `.pylibs`）。
 
 ## Docker
 
 ### Node 网关镜像
 
 ```bash
-docker build -t musicdl-web:2.1.0-beta.1 .
+docker build -t musicdl-web:2.1.0-beta.2 .
 docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
   -e MUSICDL_REMOTE=http://your-musicdl-host:3000 \
   -v "$PWD/downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.1.0-beta.1
+  musicdl-web:2.1.0-beta.2
 ```
 
 或 `docker compose up -d`。
@@ -99,11 +102,11 @@ docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
 
 ```bash
 cd backend
-docker build -t musicdl-web:2.1 .
+docker build -t musicdl-web:2.1.0-beta.2 .
 docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
   -v "$PWD/../downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.1
+  musicdl-web:2.1.0-beta.2
 ```
 
 镜像内服务监听 `0.0.0.0:3000`（容器内已设置 `MUSICDL_PORT=3000`），包含 `ffmpeg` 和 `musicdl==2.14.2`。
@@ -120,6 +123,9 @@ docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
 | `MUSICDL_CACHE` | `./.cache` | 凭证、AI 配置、质量索引等缓存目录 |
 | `MUSICDL_SEARCH_TIMEOUT` | `120` | 单次搜索超时（秒） |
 | `MUSICDL_PLAYLIST_TRACK_TIMEOUT` | `180` | 歌单单曲搜索超时（秒） |
+| `MUSICDL_PLAYLIST_SEARCH_WORKERS` | `4` | 同时搜索的歌曲数（允许 1–16） |
+| `MUSICDL_PLAYLIST_DOWNLOAD_WORKERS` | `3` | 同时下载的歌曲数（允许 1–16） |
+| `MUSICDL_PLAYLIST_DOWNLOAD_QUEUE` | `6` | 匹配成功后等待下载的歌曲上限（允许 0–64）；搜索中 + 下载中 + 等待下载不超过下载并发 + 队列，默认 9 |
 | `MUSICDL_AI_ALLOW_PRIVATE` | `0` | 设为 `1` 才允许 AI 接口访问回环/私网地址 |
 | `MUSICDL_REMOTE` | 空 | Node 模式使用的远端 MusicDL API 地址 |
 | `MUSICDL_PYTHON` | 自动查找 | Node 拉起本地 Python 后端时使用的解释器 |
@@ -145,7 +151,7 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | POST | `/api/download` · `/api/download/stream` | 下载音频 |
 | POST | `/api/check-duplicates` | 检查重复文件 |
 | POST | `/api/playlist/parse` | 解析歌单 |
-| POST | `/api/playlist/download/stream` | 歌单串行批量下载，NDJSON 流 |
+| POST | `/api/playlist/download/stream` | 歌单并发流水线批量下载，NDJSON 流（事件含 `track_start`/`track_selected`/`track_queued`/`track_downloading`/`track_processing`/`track_done`/`track_error`/`track_skipped`/`finished`） |
 | GET | `/api/quality/status` | Python 版：质量检测索引汇总 |
 | POST | `/api/quality/scan` | Python 版：扫描下载目录进行质量检测 |
 
@@ -158,6 +164,9 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | `lib/remote.js` | 远端 MusicDL API 的 JSON、NDJSON 与二进制代理 |
 | `lib/sources.js` | Node 内置来源与搜索适配 |
 | `lib/playlist.js`、`lib/translator.js` | 歌单匹配、AI 配置校验与翻译辅助 |
+| `lib/playlist-pipeline.js` | Node 侧歌单两阶段并发调度器（搜索池 / 下载池 / 有界队列 / 单终态事件） |
+| `lib/output-path.js` | 同步选择不重名的最终输出路径 |
+| `public/static/playlist-state.js` | 前端歌单状态机（与 Python 静态目录副本一致） |
 | `public/static/` | Node 版 WebUI 静态资源 |
 | `backend/server.py` | 独立 Python 后端主程序 |
 | `backend/playlist.py` | Python 歌单解析与逐曲匹配打分 |
@@ -165,7 +174,7 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | `backend/scraper.py`、`backend/tagger.py`、`backend/translator.py` | 下载后刮削、标签读写、AI 歌词翻译 |
 | `backend/static/` | 独立 Python 版 WebUI 静态资源 |
 | `backend/Dockerfile` | 独立 Python 镜像构建文件 |
-| `test/` | Node 安全与辅助函数测试 |
+| `test/` | Node 与 Python 自动化测试（含歌单并发调度测试） |
 
 ## 说明
 
@@ -173,6 +182,8 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 - 项目不存储、不传播音乐文件；搜索与下载依赖第三方音乐平台接口，部分来源可能变慢或失效。
 - 下载后的后处理会写入标签、封面和歌词，并非只保留原始音频。
 - Node 模式优先使用内置 Python 后端执行搜索/解析；下载器、歌单下载流程与部分配置仍由 Node 实现。两种模式的来源数量与功能因此不同，以 `/api/health`、`/api/sources` 实际返回为准。
+- 版本 `2.1.0-beta.2` 的歌单并发优化点在本地标签 `pre-playlist-concurrency`（基线提交 `b7387a5`）之后；回滚到优化前可执行 `git switch --detach pre-playlist-concurrency`。
+- Python 并发说明：`MusicClient` 的 session/audio_link_tester 会按请求重建，不能共享缓存实例，因此 `get_client` 改为每次创建独立客户端；歌单任务使用 `.temp/playlist/<run>/task_<index>` 独立目录，`_flatten_output`/`_tidy_output` 只处理当前任务目录，最终文件名在锁内选名后移动，避免覆盖。超时由请求级超时与协作取消共同处理，`Future.cancel()` 只取消未开始任务；客户端断开后停止派发新任务并由 worker 清理临时目录。
 
 <details>
 <summary>手机上的样子</summary>

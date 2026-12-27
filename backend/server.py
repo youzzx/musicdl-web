@@ -25,6 +25,7 @@ import itertools
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import sys
@@ -33,7 +34,9 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait, FIRST_COMPLETED
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -172,10 +175,10 @@ def save_credentials(obj):
     return data
 
 
-def _source_cfg(source, creds=None):
+def _source_cfg(source, creds=None, work_dir=None):
     """构造单个来源的 init cfg：work_dir + 用户填写的凭证。"""
     creds = creds if creds is not None else load_credentials()
-    cfg = {"work_dir": OUTPUT_DIR}
+    cfg = {"work_dir": work_dir or OUTPUT_DIR}
     ck = (creds.get("sources") or {}).get(source)
     if ck:
         cfg["default_search_cookies"] = ck
@@ -433,12 +436,14 @@ def _search_one_source(client, source, keyword):
     )
 
 
-def _flatten_output(save_path):
-    """把下载产物拍平到 OUTPUT_DIR 根目录，并清掉 musicdl 建的多层空目录。
+_OUTPUT_MOVE_LOCK = threading.Lock()
 
-    musicdl 会写成 <OUTPUT_DIR>/<来源>/<时间戳 歌名>/<文件>，
-    这里把该目录下的所有文件（含自动附带的 .lrc）搬到 <OUTPUT_DIR>/ 下，
-    再逐级删除空目录，最终只留一个 downloads/ 目录。
+
+def _flatten_output(save_path, task_root=None):
+    """把下载产物移到 OUTPUT_DIR 根目录。
+
+    歌单并发任务会把下载写到各自任务目录；task_root 给出时只处理该任务目录
+    内的产物，绝不扫描其他任务目录。最终重名选择与移动在同一把锁内完成。
     """
     if not save_path:
         return save_path
@@ -446,7 +451,12 @@ def _flatten_output(save_path):
         root = os.path.abspath(OUTPUT_DIR)
         src = os.path.abspath(save_path)
         src_dir = os.path.dirname(src)
-        if src_dir == root or not os.path.isfile(src):
+        task_abs = os.path.abspath(task_root) if task_root else None
+        allowed = task_abs is None or (
+            task_abs.startswith(root + os.sep) and
+            (src_dir == task_abs or src_dir.startswith(task_abs + os.sep))
+        )
+        if not allowed or src_dir == root or not os.path.isfile(src):
             return save_path
         os.makedirs(root, exist_ok=True)
 
@@ -461,21 +471,23 @@ def _flatten_output(save_path):
                 except OSError:
                     pass
                 continue
-            dest = os.path.join(root, name)
-            base, ext = os.path.splitext(name)
-            n = 1
-            while os.path.exists(dest):                 # 重名则加序号，不覆盖
-                dest = os.path.join(root, f"{base} ({n}){ext}")
-                n += 1
-            try:
-                shutil.move(cur, dest)
-            except Exception:  # noqa: BLE001
-                continue
+            with _OUTPUT_MOVE_LOCK:
+                dest = os.path.join(root, name)
+                base, ext = os.path.splitext(name)
+                n = 1
+                while os.path.exists(dest):                 # 重名则加序号，不覆盖
+                    dest = os.path.join(root, f"{base} ({n}){ext}")
+                    n += 1
+                try:
+                    shutil.move(cur, dest)
+                except Exception:  # noqa: BLE001
+                    continue
             if os.path.abspath(cur) == src:
                 new_main = dest
 
         cur_dir = src_dir                                 # 逐级删空目录
-        while cur_dir != root and cur_dir.startswith(root + os.sep):
+        stop = task_abs or root
+        while cur_dir != stop and cur_dir.startswith(root + os.sep):
             try:
                 os.rmdir(cur_dir)
             except OSError:
@@ -486,10 +498,15 @@ def _flatten_output(save_path):
         return save_path
 
 
-def _tidy_output():
-    """清掉 musicdl 散落的元数据缓存（*.pkl）与空目录，让 downloads/ 里只剩音频文件。"""
+def _tidy_output(task_root=None):
+    """清掉元数据缓存（*.pkl）与空目录；歌单任务只清理自己的目录。"""
     try:
-        root = os.path.abspath(OUTPUT_DIR)
+        if task_root:
+            root = os.path.abspath(task_root)
+            if not root.startswith(os.path.abspath(OUTPUT_DIR) + os.sep) or not os.path.isdir(root):
+                return
+        else:
+            root = os.path.abspath(OUTPUT_DIR)
         if not os.path.isdir(root):
             return
         for cur_dir, _dirs, files in os.walk(root, topdown=False):
@@ -932,15 +949,18 @@ def _soulseek_download(song, progress=None):
     return [song]
 
 
-def _finalize_download(song, downloaded, client=None, progress=None):
-    """下载后处理（同源刮削 + AI 翻译 + 写标签）+ 拍平 + 清理。"""
+def _finalize_download(song, downloaded, client=None, progress=None, task_root=None):
+    """下载后处理（同源刮削 + AI 翻译 + 写标签）+ 拍平 + 清理。
+
+    task_root 非空时只允许移动该任务目录内的产物，并只清理该任务目录。
+    """
     saved = []
     for d in (downloaded or []):
         # 以「实际下载下来的那条 SongInfo」为主体去刮削，来源天然一致
         info = _postprocess_downloaded(getattr(d, "save_path", None),
                                        d if d is not None else song, client,
                                        progress=progress)
-        flat_path = _flatten_output(info["path"])
+        flat_path = _flatten_output(info["path"], task_root=task_root)
         qres = None
         try:
             qres = quality.analyze(flat_path, force=True) if flat_path else None
@@ -964,7 +984,7 @@ def _finalize_download(song, downloaded, client=None, progress=None):
             "scrape_error": info.get("scrape_error"),
             "debug": info.get("debug"),
         })
-    _tidy_output()
+    _tidy_output(task_root=task_root)
     return saved
 
 # ---------------------------------------------------------------------------
@@ -993,15 +1013,21 @@ def _cache_song(source, song):
     return rid
 
 
-def get_client(sources):
-    key = tuple(sorted(sources))
+def get_client(sources, work_dir=None):
+    """每次创建独立客户端。
+
+    musicdl 的来源客户端会在请求时重建 session/audio_link_tester，且
+    search/download 自带线程池；共享缓存实例在并发下会互相覆盖状态，
+    因此不再复用缓存，歌单任务再额外传入独立 work_dir。
+    """
     creds = load_credentials()
-    with CLIENT_CACHE_LOCK:
-        if key not in CLIENT_CACHE:
-            cfg = {s: _source_cfg(s, creds) for s in sources}
-            CLIENT_CACHE[key] = _musicdl.MusicClient(
-                music_sources=list(sources), init_music_clients_cfg=cfg)
-        return CLIENT_CACHE[key]
+    cfg = {s: _source_cfg(s, creds, work_dir=work_dir) for s in sources}
+    kwargs = {"music_sources": list(sources), "init_music_clients_cfg": cfg}
+    if work_dir:
+        # 请求级超时，避免单首卡死请求长期占用工作线程
+        timeout = (10, max(30, min(PLAYLIST_TRACK_TIMEOUT, 180)))
+        kwargs["requests_overrides"] = {s: {"timeout": timeout} for s in sources}
+    return _musicdl.MusicClient(**kwargs)
 
 
 def _is_previewable(song):
@@ -1065,6 +1091,24 @@ PLAYLIST_PREFERRED = {
 PLAYLIST_FALLBACK = ["QQMusicClient", "NeteaseMusicClient", "KugouMusicClient"]
 PLAYLIST_TRACK_TIMEOUT = float(os.environ.get("MUSICDL_PLAYLIST_TRACK_TIMEOUT", "180"))
 
+
+def _env_int(name, default, low, high):
+    """读取有界整数配置；非法值回退默认值，越界值钳制到范围内。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+PLAYLIST_SEARCH_WORKERS = _env_int("MUSICDL_PLAYLIST_SEARCH_WORKERS", 4, 1, 16)
+PLAYLIST_DOWNLOAD_WORKERS = _env_int("MUSICDL_PLAYLIST_DOWNLOAD_WORKERS", 3, 1, 16)
+PLAYLIST_DOWNLOAD_QUEUE = _env_int("MUSICDL_PLAYLIST_DOWNLOAD_QUEUE", 6, 0, 64)
+PLAYLIST_DOWNLOAD_TIMEOUT = max(PLAYLIST_TRACK_TIMEOUT, 600.0)
+
 def _playlist_sources_for(parsed_source, available):
     want = list(PLAYLIST_PREFERRED.get(parsed_source, [])) + list(PLAYLIST_FALLBACK)
     out = []
@@ -1073,23 +1117,28 @@ def _playlist_sources_for(parsed_source, available):
             out.append(s)
     return out
 
-def _playlist_search_tracks(tracks, sources, emit=None):
-    from concurrent.futures import ThreadPoolExecutor, wait as _wait
+def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_event=None):
     avail = available_sources()
     srcs = [s for s in sources if s in avail]
     if not srcs:
         return [{"track": t, "chosen": None, "candidates": [], "error": "没有可用的音乐来源"} for t in tracks]
     out = []
     for idx, t in enumerate(tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            out.append({"track": t, "chosen": None, "candidates": [], "error": "已取消"})
+            continue
         candidates = []
         errors = []
         keyword = " ".join([t.get("title") or "", (t.get("artists") or [""])[0] or ""]).strip()
         pool = ThreadPoolExecutor(max_workers=max(1, len(srcs)))
         def run_src(src):
             try:
-                client = get_client([src])
+                # 每个任务/来源独立客户端：musicdl 的 session 与搜索线程池不能共享实例
+                client = get_client([src], work_dir=task_dir)
                 last_err = None
                 for attempt in range(2):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return src, [], "已取消"
                     try:
                         songs = _search_one_source(client, src, keyword) or []
                     except Exception as exc:
@@ -1103,9 +1152,13 @@ def _playlist_search_tracks(tracks, sources, emit=None):
             except Exception as exc:
                 return src, [], f"{src}: {type(exc).__name__}: {exc}"
         futs = {pool.submit(run_src, src): src for src in srcs}
-        done, pending = _wait(list(futs), timeout=PLAYLIST_TRACK_TIMEOUT)
+        done, pending = _futures_wait(list(futs), timeout=PLAYLIST_TRACK_TIMEOUT)
         for f in done:
-            src, songs, err = f.result()
+            try:
+                src, songs, err = f.result()
+            except Exception as exc:
+                errors.append(f"{futs.get(f, '来源')}: {type(exc).__name__}: {exc}")
+                continue
             if err:
                 errors.append(err)
             for song in songs or []:
@@ -1123,7 +1176,11 @@ def _playlist_search_tracks(tracks, sources, emit=None):
                 })
         for f in pending:
             errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
+            f.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
+        if cancel_event is not None and cancel_event.is_set():
+            out.append({"track": t, "chosen": None, "candidates": [], "error": "已取消"})
+            continue
         if not candidates:
             out.append({"track": t, "chosen": None, "candidates": [], "error": "；".join(errors) or "所有来源均未搜到可用资源"})
             continue
@@ -1134,29 +1191,304 @@ def _playlist_search_tracks(tracks, sources, emit=None):
         out.append({"track": t, "chosen": best, "candidates": ranked[:8], "error": ""})
     return out
 
-def _playlist_download_one(track_info, progress=None):
+
+def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
+                           search_workers, download_workers, queue_limit,
+                           search_timeout=None, download_timeout=None):
+    """歌单两阶段流水线（可注入 worker，便于测试）。
+
+    - 搜索池与下载池独立；下载预留位 = 搜索中 + 下载中 + 等待下载 <= 下载池+队列
+    - 搜索完成立即入下载队列，不等待整张歌单搜索结束
+    - 只有主线程调用 emit；每个 index 只进入一次终态
+    """
+    total = len(tracks)
+    search_timeout = PLAYLIST_TRACK_TIMEOUT if search_timeout is None else search_timeout
+    download_timeout = PLAYLIST_DOWNLOAD_TIMEOUT if download_timeout is None else download_timeout
+    max_download_backlog = download_workers + queue_limit
+    event_queue = queue.Queue()
+    terminal = {}
+    counts = {"ok": 0, "failed": 0, "skipped": 0}
+    pending_search = deque(range(total))
+    pending_download = deque()
+    search_futs = {}
+    download_futs = {}
+    deadlines = {}
+    task_cancel = {i: threading.Event() for i in range(total)}
+    task_dirs = {}
+    dir_lock = threading.Lock()
+    connected = True
+    t0 = time.time()
+
+    def send(obj):
+        """主线程唯一出口；写失败即视为客户端断开并停止后续发送。"""
+        nonlocal connected
+        if not connected:
+            return False
+        if not emit(obj):
+            connected = False
+            return False
+        return True
+    run_root = os.path.join(os.path.abspath(OUTPUT_DIR), ".temp", "playlist", uuid.uuid4().hex)
+
+    def label_for(idx):
+        t = tracks[idx]
+        return t.get("raw_title") or t.get("title") or f"第 {idx + 1} 首"
+
+    def cleanup_dir(idx):
+        with dir_lock:
+            d = task_dirs.pop(idx, None)
+            if d:
+                shutil.rmtree(d, ignore_errors=True)
+            try:
+                os.rmdir(run_root)
+            except OSError:
+                pass
+
+    def mark_terminal(idx, kind, payload):
+        if idx in terminal:
+            return
+        terminal[idx] = kind
+        counts[kind] += 1
+        send(payload)
+
+    def search_job(idx):
+        task_dir = task_dirs.get(idx)
+        if task_cancel[idx].is_set():
+            cleanup_dir(idx)
+            return idx, None, "已取消"
+        try:
+            info = search_fn(idx, tracks[idx], task_dir, task_cancel[idx])
+        except Exception as exc:
+            cleanup_dir(idx)
+            return idx, None, f"搜索异常：{type(exc).__name__}: {exc}"
+        if not info or not info.get("chosen") or task_cancel[idx].is_set():
+            cleanup_dir(idx)
+        return idx, info, None
+
+    def download_job(idx, info):
+        task_dir = task_dirs.get(idx)
+        try:
+            if task_cancel[idx].is_set():
+                return idx, {"ok": False, "saved": None, "error": "已取消"}
+            result = download_fn(idx, info, task_dir, task_cancel[idx], event_queue)
+            return idx, result
+        except Exception as exc:
+            return idx, {"ok": False, "saved": None,
+                         "error": f"任务异常：{type(exc).__name__}: {exc}"}
+        finally:
+            cleanup_dir(idx)
+
+    def dispatch_downloads():
+        while pending_download and len(download_futs) < download_workers:
+            idx, info = pending_download.popleft()
+            if idx in terminal:
+                cleanup_dir(idx)
+                continue
+            if task_cancel[idx].is_set():
+                cleanup_dir(idx)
+                mark_terminal(idx, "failed", {
+                    "type": "track_error", "index": idx, "total": total,
+                    "error": "已取消", "text": f"失败：{label_for(idx)} — 已取消"})
+                continue
+            deadlines[idx] = time.time() + download_timeout
+            send({"type": "track_downloading", "index": idx, "total": total,
+                  "text": f"[{idx + 1:02d}/{total}] 正在下载：{label_for(idx)}"})
+            if not connected:
+                return
+            fut = download_pool.submit(download_job, idx, info)
+            download_futs[fut] = idx
+
+    def dispatch_search():
+        while (pending_search and len(search_futs) < search_workers and
+               len(search_futs) + len(download_futs) + len(pending_download) < max_download_backlog):
+            idx = pending_search.popleft()
+            t = tracks[idx]
+            if idx in terminal:
+                continue
+            label = label_for(idx)
+            if not (t.get("title") or "").strip():
+                mark_terminal(idx, "skipped", {
+                    "type": "track_skipped", "index": idx, "total": total,
+                    "error": "歌名为空，跳过", "text": f"跳过：{label} — 歌名为空"})
+                continue
+            with dir_lock:
+                task_dirs[idx] = os.path.join(run_root, f"task_{idx + 1:04d}")
+                os.makedirs(task_dirs[idx], exist_ok=True)
+            deadlines[idx] = time.time() + search_timeout
+            send({"type": "track_start", "index": idx, "total": total, "track": t,
+                  "status": "searching", "text": f"[{idx + 1:02d}/{total}] 正在搜索：{label}"})
+            if not connected:
+                return
+            fut = search_pool.submit(search_job, idx)
+            search_futs[fut] = idx
+
+    def handle_search_done(fut):
+        idx = search_futs.pop(fut)
+        try:
+            idx, info, err = fut.result()
+        except Exception as exc:
+            info, err = None, f"任务异常：{type(exc).__name__}: {exc}"
+        if idx in terminal:
+            cleanup_dir(idx)
+            return
+        if err or not info or not info.get("chosen"):
+            msg = err or (info or {}).get("error") or "未匹配到目标歌曲"
+            mark_terminal(idx, "skipped", {
+                "type": "track_skipped", "index": idx, "total": total, "error": msg,
+                "text": f"跳过：{label_for(idx)} — {msg}"})
+            return
+        song = info["chosen"]["song"]
+        send({"type": "track_selected", "index": idx, "total": total,
+              "status": "matched", "source": getattr(song, "source", ""),
+              "song_name": getattr(song, "song_name", ""),
+              "singers": getattr(song, "singers", ""),
+              "ext": getattr(song, "ext", ""), "file_size": getattr(song, "file_size", ""),
+              "text": f"[{idx + 1:02d}/{total}] 已匹配：{getattr(song, 'song_name', '')} — {getattr(song, 'singers', '')}"})
+        if task_cancel[idx].is_set():
+            mark_terminal(idx, "failed", {
+                "type": "track_error", "index": idx, "total": total, "error": "已取消",
+                "text": f"失败：{label_for(idx)} — 已取消"})
+            cleanup_dir(idx)
+            return
+        pending_download.append((idx, info))
+        send({"type": "track_queued", "index": idx, "total": total, "status": "queued",
+              "text": f"[{idx + 1:02d}/{total}] 等待下载：{label_for(idx)}"})
+
+    def handle_download_done(fut):
+        idx = download_futs.pop(fut)
+        try:
+            idx, result = fut.result()
+        except Exception as exc:
+            result = {"ok": False, "error": f"任务异常：{type(exc).__name__}: {exc}"}
+        if idx in terminal:
+            return
+        if result.get("ok") and result.get("saved"):
+            mark_terminal(idx, "ok", {
+                "type": "track_done", "index": idx, "total": total,
+                "saved": result["saved"], "text": f"[{idx + 1:02d}/{total}] 完成：{label_for(idx)}"})
+        else:
+            msg = result.get("error") or "下载失败"
+            mark_terminal(idx, "failed", {
+                "type": "track_error", "index": idx, "total": total, "error": msg,
+                "text": f"[{idx + 1:02d}/{total}] 失败：{label_for(idx)} — {msg}"})
+
+    def expire_deadlines():
+        now = time.time()
+        for fut, idx in list(search_futs.items()):
+            if idx in terminal:
+                search_futs.pop(fut, None)
+                continue
+            if deadlines.get(idx, 0) and now >= deadlines[idx]:
+                search_futs.pop(fut, None)
+                task_cancel[idx].set()
+                fut.cancel()
+                mark_terminal(idx, "failed", {
+                    "type": "track_error", "index": idx, "total": total,
+                    "error": f"搜索超时（{int(search_timeout)} 秒）",
+                    "text": f"[{idx + 1:02d}/{total}] 搜索超时：{label_for(idx)}"})
+        for fut, idx in list(download_futs.items()):
+            if idx in terminal:
+                download_futs.pop(fut, None)
+                cleanup_dir(idx)
+                continue
+            if deadlines.get(idx, 0) and now >= deadlines[idx]:
+                download_futs.pop(fut, None)
+                task_cancel[idx].set()
+                fut.cancel()
+                mark_terminal(idx, "failed", {
+                    "type": "track_error", "index": idx, "total": total,
+                    "error": f"下载超时（{int(download_timeout)} 秒）",
+                    "text": f"[{idx + 1:02d}/{total}] 下载超时：{label_for(idx)}"})
+
+    search_pool = ThreadPoolExecutor(max_workers=search_workers, thread_name_prefix="playlist-search")
+    download_pool = ThreadPoolExecutor(max_workers=download_workers, thread_name_prefix="playlist-download")
+    try:
+        while True:
+            dispatch_downloads()
+            dispatch_search()
+            while True:
+                try:
+                    ev = event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if ev.get("index") is not None and ev.get("index") in terminal:
+                    continue
+                send(ev)
+                if not connected:
+                    break
+            if not connected:
+                break
+            expire_deadlines()
+            if not search_futs and not download_futs and not pending_download and not pending_search:
+                break
+            active = list(search_futs) + list(download_futs)
+            if not active:
+                continue
+            # 事件很多时也不能跳过完成处理；事件为空才短暂等待新完成。
+            done, _ = _futures_wait(active, timeout=0.05 if event_queue.empty() else 0,
+                                    return_when=FIRST_COMPLETED)
+            for fut in done:
+                if fut in search_futs:
+                    handle_search_done(fut)
+                elif fut in download_futs:
+                    handle_download_done(fut)
+        finished = connected and not search_futs and not download_futs and not pending_download and not pending_search
+        if finished and connected:
+            send({"type": "finished", "ok": counts["ok"], "failed": counts["failed"],
+                  "skipped": counts["skipped"], "total": total,
+                  "elapsed": round(time.time() - t0, 2), "qq_official": False})
+    finally:
+        if not connected:
+            for ev in task_cancel.values():
+                ev.set()
+            for fut in list(search_futs) + list(download_futs):
+                fut.cancel()
+            for idx in list(pending_search) + [i for i, _ in pending_download]:
+                cleanup_dir(idx)
+            search_futs.clear()
+            download_futs.clear()
+        search_pool.shutdown(wait=False, cancel_futures=True)
+        download_pool.shutdown(wait=False, cancel_futures=True)
+        with dir_lock:
+            try:
+                os.rmdir(run_root)
+            except OSError:
+                pass
+
+
+def _playlist_download_one(track_info, progress=None, task_root=None, cancel_event=None,
+                           stage_callback=None):
     chosen = track_info.get('chosen')
     if not chosen:
         return {"ok": False, "saved": None, "error": track_info.get("error") or "未命中目标歌曲"}
     last_err = ''
     for rank, cand in enumerate(track_info.get('candidates') or [chosen]):
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "saved": None, "error": "已取消"}
         song = cand.get('song') if isinstance(cand, dict) else cand
         if song is None:
             continue
         try:
-            client = get_client([getattr(song, 'source') or 'QQMusicClient'])
+            client = get_client([getattr(song, 'source') or 'QQMusicClient'], work_dir=task_root)
             downloaded = client.download(song_infos=[song])
         except Exception as exc:
             last_err = f"下载异常：{type(exc).__name__}: {exc}"
             continue
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "saved": None, "error": "已取消"}
         if not downloaded:
             last_err = "下载结果为空"
             continue
         try:
-            saved = _finalize_download(song, downloaded, client, progress=progress)
+            if stage_callback:
+                stage_callback("processing")
+            saved = _finalize_download(song, downloaded, client, progress=progress,
+                                       task_root=task_root)
         except Exception as exc:
             last_err = f"后处理异常：{type(exc).__name__}: {exc}"
             continue
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "saved": None, "error": "已取消"}
         if saved:
             return {"ok": True, "saved": saved, "error": ""}
         last_err = "后处理没有产出文件"
@@ -1817,9 +2149,11 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             except Exception:
                 return False
+
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         if not MUSICDL_AVAILABLE:
             emit({"type": "fatal", "error": "musicdl 依赖未安装"})
@@ -1841,49 +2175,36 @@ class Handler(BaseHTTPRequestHandler):
         if not tracks:
             emit({"type": "fatal", "error": "歌单里没有歌曲"})
             return
-        emit({"type": "playlist", "name": parsed.get("name"), "source": source, "total": len(tracks), "tracks": tracks})
+        total = len(tracks)
+        emit({"type": "playlist", "name": parsed.get("name"), "source": source, "total": total, "tracks": tracks})
         sources = _playlist_sources_for(source, available_sources())
         if not sources:
             emit({"type": "fatal", "error": "没有可用的音乐来源"})
             return
-        emit({"type": "log", "text": f"歌单「{parsed.get('name')}」共 {len(tracks)} 首；来源 {', '.join(sources)}"})
-        ok, failed, skipped = 0, 0, 0
-        t0 = time.time()
-        for idx, t in enumerate(tracks):
-            label = t.get("raw_title") or t.get("title") or f"第 {idx + 1} 首"
-            if not emit({"type": "track_start", "index": idx, "total": len(tracks), "track": t, "text": label}):
-                return
-            if not (t.get("title") or "").strip():
-                emit({"type": "track_skipped", "index": idx, "total": len(tracks), "error": "歌名为空，跳过"})
-                skipped += 1
-                continue
-            try:
-                info = _playlist_search_tracks([t], sources, emit=emit)[0]
-            except Exception as exc:
-                info = {"chosen": None, "error": f"搜索异常：{type(exc).__name__}: {exc}"}
-            if not info or not info.get("chosen"):
-                msg = (info or {}).get("error") or "未匹配到目标歌曲"
-                emit({"type": "track_skipped", "index": idx, "total": len(tracks), "error": msg, "text": f"跳过：{label} — {msg}"})
-                skipped += 1
-                continue
-            song = info['chosen']['song']
-            emit({"type": "track_selected", "index": idx, "total": len(tracks), "source": getattr(song, "source", ""),
-                  "song_name": getattr(song, "song_name", ""), "singers": getattr(song, "singers", ""),
-                  "ext": getattr(song, "ext", ""), "file_size": getattr(song, "file_size", ""),
-                  "text": f"命中：{getattr(song, 'song_name', '')} — {getattr(song, 'singers', '')}"})
-            def on_step(msg):
-                emit({"type": "log", "text": msg})
-            try:
-                result = _playlist_download_one(info, progress=on_step)
-            except Exception as exc:
-                result = {"ok": False, "saved": None, "error": f"任务异常：{type(exc).__name__}: {exc}"}
-            if result.get('ok') and result.get('saved'):
-                ok += 1
-                emit({"type": "track_done", "index": idx, "total": len(tracks), "saved": result["saved"], "text": f"完成：{label}"})
-            else:
-                failed += 1
-                emit({"type": "track_error", "index": idx, "total": len(tracks), "error": result.get("error") or "下载失败", "text": f"失败：{label} — {result.get('error') or '下载失败'}，已跳过"})
-        emit({"type": "finished", "ok": ok, "failed": failed, "skipped": skipped, "total": len(tracks), "elapsed": round(time.time() - t0, 2), "qq_official": False})
+        emit({"type": "log", "text": f"歌单「{parsed.get('name')}」共 {total} 首；来源 {', '.join(sources)}"})
+
+        def label_for(idx):
+            t = tracks[idx]
+            return t.get("raw_title") or t.get("title") or f"第 {idx + 1} 首"
+
+        def search_fn(idx, track, task_dir, cancel_event):
+            return _playlist_search_tracks([track], sources, task_dir=task_dir,
+                                           cancel_event=cancel_event)[0]
+
+        def download_fn(idx, info, task_dir, cancel_event, events):
+            def on_log(msg):
+                events.put({"type": "log", "index": idx, "total": total,
+                            "text": f"[{idx + 1:02d}/{total}] {label_for(idx)}：{msg}"})
+            def on_stage(stage):
+                if stage == "processing" and not cancel_event.is_set():
+                    events.put({"type": "track_processing", "index": idx, "total": total,
+                                "text": f"[{idx + 1:02d}/{total}] 正在后处理：{label_for(idx)}"})
+            return _playlist_download_one(info, progress=on_log, task_root=task_dir,
+                                          cancel_event=cancel_event, stage_callback=on_stage)
+
+        _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
+                               PLAYLIST_SEARCH_WORKERS, PLAYLIST_DOWNLOAD_WORKERS,
+                               PLAYLIST_DOWNLOAD_QUEUE)
 
     def _download(self, body):
         if not MUSICDL_AVAILABLE:

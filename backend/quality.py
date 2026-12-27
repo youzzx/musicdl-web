@@ -343,7 +343,8 @@ def index_summary():
 def _save_index(data):
     try:
         os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
-        tmp = INDEX_FILE + ".tmp"
+        # 并发写入时使用唯一临时文件，避免多个任务争用同一个 .tmp
+        tmp = f"{INDEX_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False)
         os.replace(tmp, INDEX_FILE)
@@ -384,7 +385,9 @@ def index_for(path):
 # ---------------------------------------------------------------------------
 def iter_audio(root, exts=(".flac", ".wav", ".ape", ".aiff", ".aif", ".alac",
                           ".mp3", ".m4a", ".ogg", ".opus", ".aac")):
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, dirs, files in os.walk(root):
+        # 正在下载的歌单任务目录不是正式曲库，避免质量扫描读到半成品
+        dirs[:] = [d for d in dirs if d != ".temp"]
         for name in files:
             if name.lower().endswith(exts):
                 yield os.path.join(dirpath, name)

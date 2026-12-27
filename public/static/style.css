@@ -1451,7 +1451,12 @@ input[type="checkbox"] {
 .track-item[data-state="fail"] .track-state { color: var(--err); font-weight: 500; }
 .track-item[data-state="skipped"] .track-state { color: var(--warn); }
 .track-item[data-state="searching"] .track-state,
-.track-item[data-state="selected"] .track-state { color: var(--accent); font-weight: 500; }
+.track-item[data-state="selected"] .track-state,
+.track-item[data-state="matched"] .track-state,
+.track-item[data-state="queued"] .track-state,
+.track-item[data-state="downloading"] .track-state,
+.track-item[data-state="processing"] .track-state,
+.track-item[data-state="retry"] .track-state { color: var(--accent); font-weight: 500; }
 
 /* ---------- Downloads View ---------- */
 .summary-grid {

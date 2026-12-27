@@ -1,15 +1,16 @@
 {
   "name": "musicdl-web",
-  "version": "2.1.0-beta.1",
+  "version": "2.1.0-beta.2",
   "private": true,
   "type": "module",
   "description": "MusicDL Web — Node.js Express server serving the MusicDL web UI and API",
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check lib/playlist.js && node --check lib/translator.js && node --check lib/sources.js",
-    "lint": "node --check server.js && node --check lib/playlist.js && node --check lib/translator.js && node --check lib/sources.js",
-    "test": "node test/security.test.mjs"
+    "build": "node --check server.js && node --check lib/playlist.js && node --check lib/translator.js && node --check lib/sources.js && node --check lib/playlist-pipeline.js",
+    "lint": "node --check server.js && node --check lib/playlist.js && node --check lib/translator.js && node --check lib/sources.js && node --check lib/playlist-pipeline.js",
+    "test": "node --test test/security.test.mjs test/playlist-concurrency.test.mjs",
+    "test:python": "python -m unittest discover -s test -p 'test_*.py'"
   },
   "engines": {
     "node": ">=20"

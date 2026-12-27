@@ -1696,7 +1696,7 @@
             <div class="track-title">${escapeHtml(t.title || '(未知)')}${t.version ? ` (${escapeHtml(VER_ZH[t.version] || t.version)})` : ''}</div>
             <div class="track-artist">${escapeHtml((t.artists || []).join(' / ') || '未知歌手')}</div>
           </div>
-          <span class="track-state">等待</span>
+          <span class="track-state">${escapeHtml((window.PlaylistState?.STATE_LABELS || {}).pending || '等待')}</span>
         </li>`).join('');
       playlistHint.textContent = `解析成功：共 ${tracks.length} 首`;
       playlistHint.className = 'hint ok';
@@ -1740,7 +1740,10 @@
       pct: 0,
       stage: '准备中',
       error: '',
+      concurrency: { searching: 0, queued: 0, downloading: 0 },
     };
+    const tracker = window.PlaylistState?.createPlaylistTracker((playlistParsed.tracks || []).length);
+    const fallbackLabels = { searching: '搜索中', matched: '已匹配', queued: '等待下载', downloading: '下载中', processing: '后处理中', retry: '换源中', done: '已完成', failed: '失败', skipped: '已跳过' };
     dlTasks.push(task);
     dlCurrentId = task.id;
     renderDownloads();
@@ -1754,28 +1757,41 @@
       if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
       let finished = null;
       await readNdjsonStream(resp, (e) => {
+        const applied = tracker ? tracker.apply(e) : { changed: false };
+        if (applied.changed) {
+          const detail = e.type === 'track_selected'
+            ? `${e.ext || ''} ${e.file_size || ''}`.trim()
+            : '';
+          setTrackState(e.index, applied.state, applied.label + (detail ? ` · ${detail}` : ''));
+        }
+        if (e.type === 'log') {
+          dlLog(e.text);
+          return;
+        }
+        if (!tracker && ['track_start', 'track_selected', 'track_queued', 'track_downloading',
+          'track_processing', 'track_retry'].includes(e.type) && Number.isInteger(e.index)) {
+          const st = { track_start: 'searching', track_selected: 'matched', track_queued: 'queued',
+            track_downloading: 'downloading', track_processing: 'processing', track_retry: 'retry' }[e.type];
+          setTrackState(e.index, st, fallbackLabels[st] || st);
+        }
         switch (e.type) {
-          case 'log': dlLog(e.text); break;
           case 'track_start':
-            setTrackState(e.index, 'searching', '搜索中');
-            task.pct = Math.round((100 * e.index) / (e.total || 1));
-            task.stage = `搜索 ${e.index + 1}/${e.total}`;
-            renderDownloads();
-            break;
           case 'track_selected':
-            setTrackState(e.index, 'selected', `${e.ext || ''} ${e.file_size || ''}`.trim() || '下载中');
-            dlLog(e.text, 'ok');
+          case 'track_queued':
+          case 'track_downloading':
+          case 'track_processing':
+          case 'track_retry':
             break;
           case 'track_done':
-            setTrackState(e.index, 'done', '已完成');
+            if (!tracker) setTrackState(e.index, 'done', '已完成');
             dlLog(e.text, 'ok');
             break;
           case 'track_skipped':
-            setTrackState(e.index, 'skipped', `跳过：${e.error || ''}`);
-            dlLog(`跳过：${e.error || ''}`, 'warn');
+            if (!tracker) setTrackState(e.index, 'skipped', `跳过：${e.error || ''}`);
+            dlLog(e.text || `跳过：${e.error || ''}`, 'warn');
             break;
           case 'track_error':
-            setTrackState(e.index, 'fail', '失败');
+            if (!tracker) setTrackState(e.index, 'fail', '失败');
             dlLog(e.text, 'err');
             break;
           case 'fatal':
@@ -1784,13 +1800,21 @@
             finished = e;
             break;
         }
+        if (tracker) {
+          const st = applied.stats || tracker.stats();
+          task.pct = st.progress;
+          task.concurrency = { searching: st.searching, queued: st.queued, downloading: st.downloading };
+          task.stage = `完成 ${st.completed}/${st.total} · 搜索中 ${st.searching} · 等待 ${st.queued} · 下载中 ${st.downloading}`;
+          renderDownloads();
+        }
       });
       if (finished) {
+        const consistent = tracker ? tracker.isConsistentFinished(finished) : true;
         task.status = 'done';
         task.pct = 100;
         task.stage = `完成 ${finished.ok} · 失败 ${finished.failed} · 跳过 ${finished.skipped}`;
-        playlistHint.textContent = task.stage;
-        playlistHint.className = 'hint' + (finished.failed ? ' warn' : ' ok');
+        playlistHint.textContent = consistent ? task.stage : `统计不一致：${task.stage}（总 ${finished.total}）`;
+        playlistHint.className = 'hint' + ((finished.failed || !consistent) ? ' warn' : ' ok');
         showToast(`歌单处理完成：成功 ${finished.ok} 首`, finished.failed ? 'warn' : 'ok');
       }
     } catch (err) {
