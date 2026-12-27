@@ -1,10 +1,10 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN" data-theme="paper">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>MusicDL</title>
-  <meta name="description" content="多平台音乐搜索、试听、歌单批量下载与歌词翻译工具" />
+  <meta name="description" content="多平台音乐搜索、试听、下载与歌单批量下载工具" />
   <link rel="icon" type="image/svg+xml" href="/static/avatar.svg?v=4" />
   <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png?v=3" />
   <link rel="apple-touch-icon" href="/static/avatar.png?v=3" />
@@ -392,8 +392,8 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">QQ 音乐官方解析</div>
-                <div class="field-sub">开启后使用下方会员 Cookie 访问 QQ 音乐接口</div>
+                <div class="field-label">QQ 音乐 Cookie</div>
+                <div class="field-sub">用于 QQ 音乐搜索请求；官方解析下载尚未接入</div>
               </div>
               <label class="switch" for="qqOfficialEnabled">
                 <input type="checkbox" id="qqOfficialEnabled" />
@@ -407,8 +407,8 @@
           <div class="divider"></div>
 
           <div class="form-group">
-            <label class="field-label" for="quarkCookie">夸克网盘 Cookie</label>
-            <div class="field-sub">填写后可解锁需要夸克网盘的音乐来源</div>
+            <label class="field-label" for="quarkCookie">夸克网盘 Cookie（预留）</label>
+            <div class="field-sub">当前 Node 版尚未接入夸克来源，填写不会解锁来源</div>
             <textarea class="textarea" id="quarkCookie" rows="3" spellcheck="false" placeholder="粘贴夸克网盘 Cookie"></textarea>
             <p class="hint" id="quarkHint"></p>
             <p class="muted" id="quarkTags"></p>
@@ -443,8 +443,8 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">启用 AI 歌词翻译</div>
-                <div class="field-sub">兼容所有 OpenAI /chat/completions 格式接口</div>
+                <div class="field-label">AI 接口配置（预留）</div>
+                <div class="field-sub">可保存配置并测试连接；歌词翻译尚未接入下载流程</div>
               </div>
               <label class="switch" for="aiEnabled">
                 <input type="checkbox" id="aiEnabled" />
@@ -478,7 +478,7 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">写入双语歌词</div>
+                <div class="field-label">写入双语歌词（预留）</div>
                 <div class="field-sub">保留原文并在下一行附加「译文」</div>
               </div>
               <label class="switch" for="aiBilingual">

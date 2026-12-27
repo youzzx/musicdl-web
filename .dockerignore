@@ -2,8 +2,8 @@
 .gitignore
 docs
 scripts
+test
 downloads
 .cache
-.venv
-**/__pycache__
-**/*.pyc
+node_modules
+.env

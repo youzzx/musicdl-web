@@ -62,6 +62,33 @@
     return n * (mul[(m[2] || 'B').toUpperCase()] || 1);
   };
 
+  const LOSSY_EXTS = new Set(['M4A', 'AAC', 'OGG', 'OPUS', 'WMA']);
+  // Only extension is available in search results; rank lossless before lossy, then size.
+  const qualityRank = (r) => {
+    const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
+    if (LOSSLESS_EXTS.has(ext)) return 0;
+    if (LOSSY_EXTS.has(ext)) return 1;
+    if (ext === 'MP3') return 2;
+    return 3;
+  };
+
+  const fmtSize = (s) => {
+    const text = String(s ?? '').trim();
+    if (!text) return '';
+    if (/[a-z]/i.test(text)) return text.replace(/\s+/g, ' ');
+    const bytes = typeof s === 'number' ? s : Number(text);
+    if (!Number.isFinite(bytes) || bytes < 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = bytes;
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) {
+      value /= 1024;
+      i += 1;
+    }
+    const formatted = i === 0 ? Math.round(value) : value < 10 ? value.toFixed(2) : value < 100 ? value.toFixed(1) : Math.round(value);
+    return `${formatted} ${units[i]}`;
+  };
+
   /* ---------- Toast & Status ---------- */
   const toastEl = $('toast');
   let toastTimer = 0;
@@ -420,11 +447,15 @@
   let cookiesLoaded = false;
 
   function renderCookies(d) {
-    quarkCookie.value = d.quark || '';
+    quarkCookie.value = '';
+    quarkCookie.placeholder = d.quark_set ? `已保存：${d.quark || '已设置'}（留空保持不变）` : '粘贴夸克网盘 Cookie';
     const oq = d.qq_official || {};
     qqOfficialEnabled.checked = Boolean(oq.enabled);
-    qqOfficialCookie.value = oq.cookie || '';
-    qqOfficialHint.textContent = oq.enabled && !oq.cookie ? '已开启，未填写 Cookie 时将回退普通解析' : '';
+    qqOfficialCookie.value = '';
+    qqOfficialCookie.placeholder = oq.cookie_set
+      ? `已保存：${oq.cookie || '已设置'}（留空保持不变）`
+      : '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）';
+    qqOfficialHint.textContent = oq.enabled && !oq.cookie_set ? '已开启，未填写 Cookie 时将回退普通解析' : '';
     const qNames = (d.quark_slots || []).map((s) => zh(s.name));
     quarkTags.textContent = qNames.length ? `受影响来源：${qNames.join(' · ')}` : '';
     quarkHint.textContent = '';
@@ -445,10 +476,10 @@
       input.className = 'input';
       input.id = `ck_${s.name}`;
       input.dataset.src = s.name;
-      input.value = s.value || '';
+      input.value = '';
       input.spellcheck = false;
-      input.placeholder = s.name === 'TIDALMusicClient'
-        ? '需包含 access_token / refresh_token / user_id 等会话字段'
+      input.placeholder = s.value_set
+        ? `已保存：${s.value || '已设置'}（留空保持不变）`
         : '粘贴 Cookie';
       wrap.append(label, input);
       cookieSlots.appendChild(wrap);
@@ -503,24 +534,20 @@
       const v = i.value.trim();
       if (v) sources[i.dataset.src] = v;
     });
-    saveCookies(
-      {
-        quark: quarkCookie.value.trim(),
-        sources,
-        qq_official: {
-          enabled: qqOfficialEnabled.checked,
-          cookie: qqOfficialCookie.value.trim(),
-        },
-      },
-      '凭证已保存',
-    );
+    const payload = { qq_official: { enabled: qqOfficialEnabled.checked } };
+    const quark = quarkCookie.value.trim();
+    if (quark) payload.quark = quark;
+    const qqCookie = qqOfficialCookie.value.trim();
+    if (qqCookie) payload.qq_official.cookie = qqCookie;
+    if (Object.keys(sources).length) payload.sources = sources;
+    saveCookies(payload, '凭证已保存');
   });
 
   cookieClear.addEventListener('click', () => { cookieConfirmBar.hidden = false; });
   cookieClearCancel.addEventListener('click', () => { cookieConfirmBar.hidden = true; });
   cookieClearConfirm.addEventListener('click', () => {
     cookieConfirmBar.hidden = true;
-    saveCookies({ quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } }, '凭证已清空');
+    saveCookies({ clear: true }, '凭证已清空');
   });
 
   /* ---------- AI Config ---------- */
@@ -1000,7 +1027,8 @@
     }
 
     const filtered = previewOnly ? allRawResults.filter((r) => r.previewable) : allRawResults;
-    const ordered = [...filtered].sort((a, b) => sizeToBytes(b.file_size) - sizeToBytes(a.file_size));
+    const ordered = [...filtered].sort((a, b) =>
+      qualityRank(a) - qualityRank(b) || sizeToBytes(b.file_size) - sizeToBytes(a.file_size));
     currentResults = ordered;
     const validIds = new Set(ordered.map((r) => r.id));
     for (const id of [...selectedIds]) {
@@ -1031,7 +1059,9 @@
       const album = String(r.album || '').trim();
       const duration = String(r.duration || '').trim();
       const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
-      const size = String(r.file_size || '').trim();
+      const size = fmtSize(r.file_size);
+      const sizeBytes = sizeToBytes(r.file_size);
+      const sizeTitle = sizeBytes >= 0 ? `${Math.round(sizeBytes)} bytes` : '';
       const lossless = LOSSLESS_EXTS.has(ext);
 
       const metaParts = [
@@ -1039,7 +1069,7 @@
         album ? `<span>${escapeHtml(album)}</span>` : '',
         duration ? `<span class="mono-num">${escapeHtml(duration)}</span>` : '',
         ext ? `<span class="mono-num${lossless ? ' lossless' : ''}">${escapeHtml(ext)}</span>` : '',
-        size ? `<span class="mono-num">${escapeHtml(size)}</span>` : '',
+        size ? `<span class="mono-num" title="${escapeHtml(sizeTitle)}">${escapeHtml(size)}</span>` : '',
       ].filter(Boolean).join('<span aria-hidden="true">·</span>');
 
       const artTag = r.previewable ? 'button' : 'div';
@@ -1149,23 +1179,34 @@
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const raw = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        if (!raw) continue;
-        let evt = null;
-        try { evt = JSON.parse(raw); } catch { continue; }
-        if (evt) onEvent(evt);
+    const handle = (raw) => {
+      if (!raw) return;
+      let evt = null;
+      try { evt = JSON.parse(raw); } catch { return; }
+      if (evt) onEvent(evt);
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          handle(raw);
+        }
       }
+      buf += decoder.decode();
+      handle(buf.trim());
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
     }
   }
 
   async function doSearch() {
+    if (searching) return;
     const kw = keyword.value.trim();
     if (!kw) { showToast('请输入搜索关键词', 'warn'); return; }
     if (!selectedSources.size) { showToast('请至少选择一个音乐来源', 'warn'); return; }
@@ -1445,6 +1486,7 @@
         .filter((s) => map.get(s.id)?.duplicate)
         .map((s) => ({ song: s, hits: map.get(s.id).hits }));
       if (!dups.length) return { proceed: songs, skipped: 0 };
+      if (dupState.resolve) closeDupModal('cancel');
       const choice = await new Promise((resolve) => {
         openDupModal(dups);
         dupState.resolve = resolve;
@@ -1458,6 +1500,8 @@
       return { proceed: songs, skipped: 0 };
     }
   }
+
+  let batchDownloading = false;
 
   async function downloadOne(song, btn) {
     const task = dlTasks.find((t) => t.id === song.id) || {
@@ -1473,6 +1517,9 @@
     if (!dlTasks.includes(task)) dlTasks.push(task);
     dlCurrentId = task.id;
     task.status = 'running';
+    task.pct = 0;
+    task.error = '';
+    task.stage = '准备中';
     renderDownloads();
 
     if (btn) {
@@ -1502,7 +1549,8 @@
           done = e;
         }
       });
-      const saved = done?.saved?.[0];
+      if (!done) throw new Error('下载流意外结束');
+      const saved = done.saved?.[0];
       const fname = saved?.save_path ? String(saved.save_path).split(/[\\/]/).pop() : '';
       task.status = 'done';
       task.pct = 100;
@@ -1525,32 +1573,38 @@
   }
 
   async function downloadWithDuplicateCheck(songs, btn) {
-    const { proceed, skipped } = await resolveDuplicates(songs);
-    if (!proceed) return;
-    if (!proceed.length) {
-      showToast('已跳过全部重复歌曲', 'warn');
-      return;
-    }
-    resetDownloads();
-    proceed.forEach((s) => {
-      dlTasks.push({
-        id: s.id,
-        title: s.song_name || '(未知)',
-        artist: s.singers || '',
-        source: s.source || '',
-        status: 'queued',
-        pct: 0,
-        stage: '排队中',
-        error: '',
+    if (batchDownloading || playlistRunning) { showToast('已有下载任务进行中，请等待完成', 'warn'); return; }
+    batchDownloading = true;
+    try {
+      const { proceed, skipped } = await resolveDuplicates(songs);
+      if (!proceed) return;
+      if (!proceed.length) {
+        showToast('已跳过全部重复歌曲', 'warn');
+        return;
+      }
+      resetDownloads();
+      proceed.forEach((s) => {
+        dlTasks.push({
+          id: s.id,
+          title: s.song_name || '(未知)',
+          artist: s.singers || '',
+          source: s.source || '',
+          status: 'queued',
+          pct: 0,
+          stage: '排队中',
+          error: '',
+        });
       });
-    });
-    if (skipped) dlLog(`已跳过重复项 ${skipped} 首`, 'warn');
-    renderDownloads();
-    showToast(`已加入 ${proceed.length} 首到下载队列`);
-    if (proceed.length > 1) switchView('downloads');
-    for (const s of proceed) {
-      const card = [...resultsEl.querySelectorAll('.result-row')].find((el) => el.dataset.id === s.id);
-      await downloadOne(s, btn || card?.querySelector('.dl') || null);
+      if (skipped) dlLog(`已跳过重复项 ${skipped} 首`, 'warn');
+      renderDownloads();
+      showToast(`已加入 ${proceed.length} 首到下载队列`);
+      if (proceed.length > 1) switchView('downloads');
+      for (const s of proceed) {
+        const card = [...resultsEl.querySelectorAll('.result-row')].find((el) => el.dataset.id === s.id);
+        await downloadOne(s, btn || card?.querySelector('.dl') || null);
+      }
+    } finally {
+      batchDownloading = false;
     }
   }
 
@@ -1668,6 +1722,7 @@
 
   playlistDownload.addEventListener('click', async () => {
     if (playlistRunning || !playlistParsed) return;
+    if (batchDownloading) { showToast('已有下载任务进行中，请等待完成', 'warn'); return; }
     const source = playlistSource.value;
     const value = source === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
     if (!value) return;

@@ -1,16 +1,23 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
+﻿<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>MusicDL</title>
-  <meta name="description" content="多平台音乐搜索、试听、歌单批量下载与歌词翻译工具" />
-  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg" />
-  <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png" />
-  <link rel="apple-touch-icon" href="/static/avatar.png" />
+  <meta name="description" content="多平台音乐搜索、试听、下载与歌单批量下载工具" />
+  <link rel="icon" type="image/svg+xml" href="/static/avatar.svg?v=4" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/static/avatar.png?v=3" />
+  <link rel="apple-touch-icon" href="/static/avatar.png?v=3" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    try {
+      var s = JSON.parse(localStorage.getItem('musicdl.webui.settings') || '{}');
+      var t = s.themeVersion === 6 && (s.theme === 'paper' || s.theme === 'dark') ? s.theme : 'paper';
+      document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -21,7 +28,16 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#search" data-view-link="search">
-        <img class="brand-logo" src="/static/avatar.svg" alt="MusicDL" referrerPolicy="no-referrer" />
+        <svg class="brand-logo eq-logo" viewBox="0 0 256 256" role="img" aria-label="MusicDL">
+          <rect width="256" height="256" rx="56" fill="#111113" />
+          <g fill="#f5f5f7">
+            <rect class="eq-bar b1" x="49" y="108" width="22" height="40" rx="11" />
+            <rect class="eq-bar b2" x="83" y="72" width="22" height="112" rx="11" />
+            <rect class="eq-bar b3" x="117" y="48" width="22" height="160" rx="11" />
+            <rect class="eq-bar b4" x="151" y="84" width="22" height="88" rx="11" />
+            <rect class="eq-bar b5" x="185" y="104" width="22" height="48" rx="11" />
+          </g>
+        </svg>
         <span class="brand-name">MusicDL</span>
       </a>
 
@@ -120,12 +136,21 @@
             <span class="section-label">搜索进度</span>
             <span class="muted mono-num" id="consoleStatus">准备中…</span>
           </div>
-          <button class="btn-link" id="consoleToggle" type="button" aria-expanded="false">展开日志</button>
+          <button class="btn-link log-toggle" id="consoleToggle" type="button" aria-expanded="false">
+            <span class="toggle-label">展开日志</span>
+            <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
         </div>
         <div class="progress-track" role="progressbar" aria-label="搜索进度">
           <div class="progress-fill" id="consoleBar"></div>
         </div>
-        <div class="log-box" id="consoleBody" hidden></div>
+        <div class="collapse-box" id="consoleCollapse" aria-hidden="true">
+          <div class="collapse-inner">
+            <div class="log-box" id="consoleBody"></div>
+          </div>
+        </div>
       </div>
 
       <!-- 结果与批量操作统一模块 -->
@@ -138,6 +163,7 @@
             </label>
             <button class="btn-link" id="batchInvert" type="button">反选</button>
             <button class="btn-link" id="batchClear" type="button">清空</button>
+            <button class="btn-link filter-toggle" id="filterPreviewBtn" type="button" aria-pressed="false" hidden>仅看可试听</button>
             <span class="muted mono-num" id="batchCount">已选 0 项</span>
           </div>
           <button class="btn btn-primary btn-sm" id="batchDownload" type="button" disabled>下载所选</button>
@@ -151,11 +177,7 @@
             </svg>
             <p class="empty-title">输入关键词开始搜索</p>
             <p class="empty-sub">支持同时检索多个音乐来源，在线试听或批量下载到本地</p>
-            <div class="quick-links">
-              <button class="btn btn-outline btn-sm" type="button" data-quick="周杰伦">周杰伦</button>
-              <button class="btn btn-outline btn-sm" type="button" data-quick="Daft Punk">Daft Punk</button>
-              <button class="btn btn-outline btn-sm" type="button" data-quick="坂本龙一">坂本龙一</button>
-            </div>
+            <div class="quick-links" id="quickLinks"></div>
           </div>
         </div>
       </div>
@@ -228,7 +250,12 @@
             <h2 class="section-title" id="dlConsoleStatus">就绪</h2>
             <p class="section-sub" id="dlConsoleSub">等待下载任务</p>
           </div>
-          <button class="btn btn-outline btn-sm" id="dlLogToggle" type="button" aria-expanded="true">隐藏日志</button>
+          <button class="btn btn-outline btn-sm log-toggle" id="dlLogToggle" type="button" aria-expanded="true">
+            <span class="toggle-label">隐藏日志</span>
+            <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
         </div>
 
         <div class="summary-grid" id="dlSummaryGrid">
@@ -275,7 +302,11 @@
           <span class="section-label">运行日志</span>
           <span class="muted mono-num" id="dlLogCount">0 行</span>
         </div>
-        <div class="log-box open" id="dlRawLog"></div>
+        <div class="collapse-box open" id="dlLogCollapse" aria-hidden="false">
+          <div class="collapse-inner">
+            <div class="log-box open" id="dlRawLog"></div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -296,6 +327,19 @@
 
         <!-- 分页 1：外观 -->
         <div class="settings-page" id="pageBg">
+          <div class="theme-row">
+            <div>
+              <div class="field-label">界面风格</div>
+              <div class="field-sub">在古典羊皮纸与松烟暗色之间切换</div>
+            </div>
+            <div class="segmented" role="tablist" aria-label="界面风格" id="themeSwitch">
+              <button class="seg-btn active" type="button" data-theme-value="paper">唱片手札</button>
+              <button class="seg-btn" type="button" data-theme-value="dark">松烟夜韵</button>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
           <div class="form-group">
             <label class="field-label" for="bgUrl">背景图片链接</label>
             <div class="inline-row">
@@ -324,9 +368,9 @@
             <div class="slider-field">
               <div class="slider-head">
                 <label class="field-label" for="brightRange">背景亮度</label>
-                <output class="mono-num" id="brightVal">100%</output>
+                <output class="mono-num" id="brightVal">40%</output>
               </div>
-              <input type="range" class="range" id="brightRange" min="20" max="100" step="1" value="100" />
+              <input type="range" class="range" id="brightRange" min="20" max="100" step="1" value="40" />
             </div>
 
             <div class="slider-field">
@@ -348,8 +392,8 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">QQ 音乐官方解析</div>
-                <div class="field-sub">开启后使用下方会员 Cookie 访问 QQ 音乐接口</div>
+                <div class="field-label">QQ 音乐 Cookie</div>
+                <div class="field-sub">用于 QQ 音乐搜索请求；官方解析下载尚未接入</div>
               </div>
               <label class="switch" for="qqOfficialEnabled">
                 <input type="checkbox" id="qqOfficialEnabled" />
@@ -363,8 +407,8 @@
           <div class="divider"></div>
 
           <div class="form-group">
-            <label class="field-label" for="quarkCookie">夸克网盘 Cookie</label>
-            <div class="field-sub">填写后可解锁需要夸克网盘的音乐来源</div>
+            <label class="field-label" for="quarkCookie">夸克网盘 Cookie（预留）</label>
+            <div class="field-sub">当前 Node 版尚未接入夸克来源，填写不会解锁来源</div>
             <textarea class="textarea" id="quarkCookie" rows="3" spellcheck="false" placeholder="粘贴夸克网盘 Cookie"></textarea>
             <p class="hint" id="quarkHint"></p>
             <p class="muted" id="quarkTags"></p>
@@ -399,8 +443,8 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">启用 AI 歌词翻译</div>
-                <div class="field-sub">兼容所有 OpenAI /chat/completions 格式接口</div>
+                <div class="field-label">AI 接口配置（预留）</div>
+                <div class="field-sub">可保存配置并测试连接；歌词翻译尚未接入下载流程</div>
               </div>
               <label class="switch" for="aiEnabled">
                 <input type="checkbox" id="aiEnabled" />
@@ -434,7 +478,7 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">写入双语歌词</div>
+                <div class="field-label">写入双语歌词（预留）</div>
                 <div class="field-sub">保留原文并在下一行附加「译文」</div>
               </div>
               <label class="switch" for="aiBilingual">
@@ -459,6 +503,7 @@
   <!-- 底部播放器（仅在试听时显示） -->
   <footer class="player-bar" id="player" hidden aria-label="音频播放器">
     <div class="player-inner">
+      <div class="player-art" id="playerArt" aria-hidden="true"></div>
       <div class="player-info">
         <div class="player-title" id="playerTitle">—</div>
         <div class="player-artist" id="playerArtist"></div>

@@ -14,21 +14,20 @@ MusicDL Web
 
 依赖说明
 --------
-- 本仓库的后端通过 `pip install musicdl==2.14.1` 使用上游库，Docker 镜像中同样打包了该版本。
-- 所有音乐源的搜索、解析与下载逻辑均来自上游 musicdl，本项目未修改其源码。
-- 因此本项目整体适用于 PolyForm Noncommercial License 1.0.0：仅限非商业用途。
+- 当前版本为 Node.js / Express 实现，不再安装或打包 Python `musicdl` 库。
+- 项目名称和产品思路参考上游 musicdl；仓库中的服务端与前端代码见下方说明。
+- 项目整体按仓库 LICENSE 的 PolyForm Noncommercial License 1.0.0 使用：仅限非商业用途。
 
 本项目新增的部分
 ----------------
-- app/web/server.py      标准库实现的 HTTP 服务与 API（搜索流、试听代理、下载流、封面代理、凭证管理）
-- app/web/translator.py  AI 歌词翻译（OpenAI 兼容接口）
-- app/web/static/*       前端页面、样式、交互脚本与图标
-- Dockerfile 等打包相关文件
+- server.js              Express HTTP 服务与 API（搜索流、试听代理、下载流、封面代理、凭证管理）
+- lib/*.js               来源搜索、歌单解析、翻译与歌词辅助模块
+- public/static/*        前端页面、样式、交互脚本与图标
+- Dockerfile、docker-compose.yml 等打包文件
 
 第三方组件
 ----------
-- musicdl 2.14.1 — PolyForm Noncommercial 1.0.0（见上）
-- FFmpeg / FLAC   — 系统包，各自遵循其原始许可
+- Node.js / Express — 遵循各自原始许可
 
 免责声明
 --------

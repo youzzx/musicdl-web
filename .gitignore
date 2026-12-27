@@ -1,6 +1,7 @@
 # ---- 运行产物 ----
 downloads/
 .cache/
+node_modules/
 *.log
 
 # ---- Python ----

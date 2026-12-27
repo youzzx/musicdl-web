@@ -1,29 +1,32 @@
-# 本地跑 MusicDL Web（Windows）
+# 本地跑 MusicDL Web（Windows，Node.js 20+）
 #   powershell -ExecutionPolicy Bypass -File scripts\run-local.ps1
-#
-# 首次运行会自动建虚拟环境并安装 musicdl==2.14.1。
 
 param(
-    [int]$Port = 8000,
-    [string]$HostAddress = "127.0.0.1"
+    [int]$Port = 3000,
+    [string]$HostAddress = "127.0.0.1",
+    [string]$Remote = "",
+    [string]$OutputDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Venv = Join-Path $RepoRoot ".venv"
-$Python = Join-Path $Venv "Scripts\python.exe"
+Set-Location $RepoRoot
 
-if (-not (Test-Path $Python)) {
-    Write-Host "创建虚拟环境…" -ForegroundColor Cyan
-    python -m venv $Venv
-    & $Python -m pip install --upgrade pip
-    & $Python -m pip install "musicdl==2.14.1"
+if (-not (Test-Path (Join-Path $RepoRoot "node_modules"))) {
+    npm install --omit=dev
 }
 
 $env:MUSICDL_HOST = $HostAddress
 $env:MUSICDL_PORT = "$Port"
-$env:MUSICDL_OUTPUT = Join-Path $RepoRoot "downloads"
+$env:PORT = "$Port"
+if ($OutputDir) {
+    $env:MUSICDL_OUTPUT = $OutputDir
+} else {
+    $env:MUSICDL_OUTPUT = Join-Path $RepoRoot "downloads"
+}
 $env:MUSICDL_CACHE = Join-Path $RepoRoot ".cache"
+if ($Remote) { $env:MUSICDL_REMOTE = $Remote } else { Remove-Item Env:MUSICDL_REMOTE -ErrorAction SilentlyContinue }
 
-Write-Host "启动 http://${HostAddress}:${Port}" -ForegroundColor Green
-& $Python (Join-Path $RepoRoot "app\web\server.py")
+$mode = if ($Remote) { "远端搜索 $Remote" } else { "本地搜索" }
+Write-Host "启动 http://${HostAddress}:${Port}（$mode）" -ForegroundColor Green
+& node server.js

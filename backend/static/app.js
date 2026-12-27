@@ -62,15 +62,49 @@
     return n * (mul[(m[2] || 'B').toUpperCase()] || 1);
   };
 
+  const LOSSY_EXTS = new Set(['M4A', 'AAC', 'OGG', 'OPUS', 'WMA']);
+  // Only extension is available in search results; rank lossless before lossy, then size.
+  const qualityRank = (r) => {
+    const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
+    if (LOSSLESS_EXTS.has(ext)) return 0;
+    if (LOSSY_EXTS.has(ext)) return 1;
+    if (ext === 'MP3') return 2;
+    return 3;
+  };
+
+  const fmtSize = (s) => {
+    const text = String(s ?? '').trim();
+    if (!text) return '';
+    if (/[a-z]/i.test(text)) return text.replace(/\s+/g, ' ');
+    const bytes = typeof s === 'number' ? s : Number(text);
+    if (!Number.isFinite(bytes) || bytes < 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = bytes;
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) {
+      value /= 1024;
+      i += 1;
+    }
+    const formatted = i === 0 ? Math.round(value) : value < 10 ? value.toFixed(2) : value < 100 ? value.toFixed(1) : Math.round(value);
+    return `${formatted} ${units[i]}`;
+  };
+
   /* ---------- Toast & Status ---------- */
   const toastEl = $('toast');
   let toastTimer = 0;
+  let toastHideTimer = 0;
   function showToast(text, kind = '') {
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
     toastEl.textContent = text;
     toastEl.className = 'toast' + (kind ? ' ' + kind : '');
     toastEl.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2600);
+    void toastEl.offsetWidth;
+    toastEl.classList.add('open');
+    toastTimer = setTimeout(() => {
+      toastEl.classList.remove('open');
+      toastHideTimer = setTimeout(() => { toastEl.hidden = true; }, 220);
+    }, 2600);
   }
 
   const statusBar = $('statusBar');
@@ -81,6 +115,97 @@
     statusDot.className = 'status-dot' + (kind === 'warn' ? ' warn' : kind === 'err' ? ' err' : '');
   }
 
+  /* ---------- Sliding Indicators (Nav & Segmented Controls) ---------- */
+  const navEl = document.querySelector('.nav');
+  let navIndicator = null;
+  if (navEl) {
+    navIndicator = document.createElement('span');
+    navIndicator.className = 'nav-indicator';
+    navIndicator.setAttribute('aria-hidden', 'true');
+    navEl.appendChild(navIndicator);
+    navEl.classList.add('has-indicator');
+  }
+
+  function moveIndicator(ind, container, active, immediate = false) {
+    if (!ind) return;
+    if (!active || !container || !container.offsetParent) {
+      ind.classList.remove('visible');
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const bRect = active.getBoundingClientRect();
+    const w = bRect.width;
+    if (w <= 0) return;
+    const x = bRect.left - cRect.left;
+    const tf = `translate3d(${x}px, 0, 0) scaleX(${w})`;
+    if (immediate) {
+      const prev = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.transform = tf;
+      ind.classList.add('visible');
+      void ind.offsetWidth;
+      ind.style.transition = prev;
+      return;
+    }
+    ind.style.transform = tf;
+    ind.classList.add('visible');
+  }
+
+  function updateNavIndicator(immediate = false) {
+    if (!navEl || !navIndicator) return;
+    moveIndicator(navIndicator, navEl, navEl.querySelector('.nav-btn.active'), immediate);
+  }
+
+  function updateSegmentedIndicator(seg, immediate = false) {
+    if (!seg) return;
+    const ind = seg.querySelector(':scope > .seg-indicator');
+    const active = seg.querySelector(':scope > .seg-btn.active');
+    if (!ind) return;
+    if (!active || !seg.offsetParent) {
+      ind.classList.remove('visible');
+      return;
+    }
+    const sRect = seg.getBoundingClientRect();
+    const bRect = active.getBoundingClientRect();
+    if (bRect.width <= 0 || sRect.width <= 0) return;
+    const left = Math.max(0, bRect.left - sRect.left);
+    const right = Math.max(0, sRect.right - bRect.right);
+    const cp = `inset(0 ${right}px 0 ${left}px round 3px)`;
+    if (immediate) {
+      const prev = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.clipPath = cp;
+      ind.classList.add('visible');
+      void ind.offsetWidth;
+      ind.style.transition = prev;
+      return;
+    }
+    ind.style.clipPath = cp;
+    ind.classList.add('visible');
+  }
+
+  function updateAllSegmentedIndicators(immediate = false) {
+    document.querySelectorAll('.segmented').forEach((seg) => updateSegmentedIndicator(seg, immediate));
+  }
+
+  document.querySelectorAll('.segmented').forEach((seg) => {
+    const ind = document.createElement('span');
+    ind.className = 'seg-indicator';
+    ind.setAttribute('aria-hidden', 'true');
+    seg.prepend(ind);
+    seg.classList.add('has-indicator');
+  });
+
+  window.addEventListener('resize', () => {
+    updateNavIndicator(true);
+    updateAllSegmentedIndicators(true);
+  });
+
+  if (typeof ResizeObserver !== 'undefined' && navEl) {
+    const navRo = new ResizeObserver(() => updateNavIndicator(false));
+    navEl.querySelectorAll('.nav-btn').forEach((b) => navRo.observe(b));
+  }
+
   /* ---------- View Routing (Search / Playlist / Downloads / Settings) ---------- */
   const VIEWS = {
     search: $('viewSearch'),
@@ -88,10 +213,19 @@
     downloads: $('viewDownloads'),
     settings: $('viewSettings'),
   };
+  const VIEW_ORDER = { search: 0, playlist: 1, downloads: 2, settings: 3 };
   let activeView = 'search';
 
-  function switchView(name) {
+  function triggerEnterClass(el, cls) {
+    el.classList.remove('enter-next', 'enter-prev', 'enter-fade', 'tab-enter');
+    void el.offsetWidth;
+    el.classList.add(cls);
+  }
+
+  function switchView(name, opts = {}) {
     if (!VIEWS[name]) name = 'search';
+    const prev = activeView;
+    const changed = prev !== name;
     activeView = name;
     Object.entries(VIEWS).forEach(([k, el]) => {
       el.hidden = k !== name;
@@ -102,6 +236,16 @@
       btn.setAttribute('aria-selected', String(on));
     });
     $('openSettingsBtn').classList.toggle('active', name === 'settings');
+    if (changed && !opts.silent) {
+      const cls = prev === 'settings' || name === 'settings'
+        ? 'enter-fade'
+        : (VIEW_ORDER[name] > VIEW_ORDER[prev] ? 'enter-next' : 'enter-prev');
+      triggerEnterClass(VIEWS[name], cls);
+    }
+    requestAnimationFrame(() => {
+      updateNavIndicator(Boolean(opts.immediate));
+      updateAllSegmentedIndicators(true);
+    });
     if (name === 'settings') {
       if (activeSettingsTab === 'cookie') loadCookies();
       if (activeSettingsTab === 'ai') loadAiConfig();
@@ -135,21 +279,21 @@
 
   const THEME_LABELS = {
     paper: '唱片手札',
-    dark: '黑胶暗房',
-    light: '简洁浅色',
+    dark: '松烟夜韵',
   };
-  const VALID_THEMES = new Set(['paper', 'dark', 'light']);
+  const VALID_THEMES = new Set(['paper', 'dark']);
 
   const settings = Object.assign(
-    { theme: 'paper', themeVersion: 2, url: '', blur: 0, brightness: 100, opacity: 0.96, volume: 0.7, muted: false },
+    { theme: 'paper', themeVersion: 6, url: '', blur: 0, brightness: 40, opacity: 0.96, volume: 0.7, muted: false },
     (() => { try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); } catch { return {}; } })(),
   );
-  if (settings.themeVersion !== 2 || !VALID_THEMES.has(settings.theme)) {
-    settings.theme = 'paper';
-    settings.themeVersion = 2;
+  if (settings.themeVersion !== 6 || !VALID_THEMES.has(settings.theme)) {
+    settings.theme = settings.theme === 'dark' ? 'dark' : 'paper';
+    settings.themeVersion = 6;
+    settings.brightness = 40;
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {}
   }
-  settings.brightness = Math.max(20, Math.min(100, Number(settings.brightness) || 100));
+  settings.brightness = Math.max(20, Math.min(100, Number(settings.brightness) || 40));
   settings.opacity = Math.max(0.4, Math.min(1, Number(settings.opacity) || 0.96));
 
   function applyTheme() {
@@ -157,13 +301,14 @@
     document.querySelectorAll('#themeSwitch .seg-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.themeValue === settings.theme);
     });
+    updateSegmentedIndicator($('themeSwitch'));
   }
 
   document.querySelectorAll('#themeSwitch .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const next = btn.dataset.themeValue;
       settings.theme = VALID_THEMES.has(next) ? next : 'paper';
-      settings.themeVersion = 2;
+      settings.themeVersion = 6;
       applyTheme();
       saveSettings();
       showToast(`已切换为「${THEME_LABELS[settings.theme]}」风格`);
@@ -246,10 +391,10 @@
   glassRange.addEventListener('input', () => { settings.opacity = Number(glassRange.value) / 100; applyOpacity(); saveSettings(); });
   bgReset.addEventListener('click', () => {
     settings.theme = 'paper';
-    settings.themeVersion = 2;
+    settings.themeVersion = 6;
     settings.url = '';
     settings.blur = 0;
-    settings.brightness = 100;
+    settings.brightness = 40;
     settings.opacity = 0.96;
     saveSettings();
     applyTheme();
@@ -268,13 +413,16 @@
   let activeSettingsTab = 'bg';
 
   function showSettingsTab(key) {
+    const changed = activeSettingsTab !== key;
     activeSettingsTab = key;
     SETTINGS_TABS.forEach((t) => {
       const on = t.key === key;
       t.btn.classList.toggle('active', on);
       t.btn.setAttribute('aria-selected', String(on));
       t.page.hidden = !on;
+      if (on && changed) triggerEnterClass(t.page, 'tab-enter');
     });
+    updateSegmentedIndicator($('tabBg')?.closest('.segmented'));
     if (key === 'cookie') loadCookies();
     if (key === 'ai') loadAiConfig();
   }
@@ -299,11 +447,15 @@
   let cookiesLoaded = false;
 
   function renderCookies(d) {
-    quarkCookie.value = d.quark || '';
+    quarkCookie.value = '';
+    quarkCookie.placeholder = d.quark_set ? `已保存：${d.quark || '已设置'}（留空保持不变）` : '粘贴夸克网盘 Cookie';
     const oq = d.qq_official || {};
     qqOfficialEnabled.checked = Boolean(oq.enabled);
-    qqOfficialCookie.value = oq.cookie || '';
-    qqOfficialHint.textContent = oq.enabled && !oq.cookie ? '已开启，未填写 Cookie 时将回退普通解析' : '';
+    qqOfficialCookie.value = '';
+    qqOfficialCookie.placeholder = oq.cookie_set
+      ? `已保存：${oq.cookie || '已设置'}（留空保持不变）`
+      : '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）';
+    qqOfficialHint.textContent = oq.enabled && !oq.cookie_set ? '已开启，未填写 Cookie 时将回退普通解析' : '';
     const qNames = (d.quark_slots || []).map((s) => zh(s.name));
     quarkTags.textContent = qNames.length ? `受影响来源：${qNames.join(' · ')}` : '';
     quarkHint.textContent = '';
@@ -324,10 +476,10 @@
       input.className = 'input';
       input.id = `ck_${s.name}`;
       input.dataset.src = s.name;
-      input.value = s.value || '';
+      input.value = '';
       input.spellcheck = false;
-      input.placeholder = s.name === 'TIDALMusicClient'
-        ? '需包含 access_token / refresh_token / user_id 等会话字段'
+      input.placeholder = s.value_set
+        ? `已保存：${s.value || '已设置'}（留空保持不变）`
         : '粘贴 Cookie';
       wrap.append(label, input);
       cookieSlots.appendChild(wrap);
@@ -382,24 +534,20 @@
       const v = i.value.trim();
       if (v) sources[i.dataset.src] = v;
     });
-    saveCookies(
-      {
-        quark: quarkCookie.value.trim(),
-        sources,
-        qq_official: {
-          enabled: qqOfficialEnabled.checked,
-          cookie: qqOfficialCookie.value.trim(),
-        },
-      },
-      '凭证已保存',
-    );
+    const payload = { qq_official: { enabled: qqOfficialEnabled.checked } };
+    const quark = quarkCookie.value.trim();
+    if (quark) payload.quark = quark;
+    const qqCookie = qqOfficialCookie.value.trim();
+    if (qqCookie) payload.qq_official.cookie = qqCookie;
+    if (Object.keys(sources).length) payload.sources = sources;
+    saveCookies(payload, '凭证已保存');
   });
 
   cookieClear.addEventListener('click', () => { cookieConfirmBar.hidden = false; });
   cookieClearCancel.addEventListener('click', () => { cookieConfirmBar.hidden = true; });
   cookieClearConfirm.addEventListener('click', () => {
     cookieConfirmBar.hidden = true;
-    saveCookies({ quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } }, '凭证已清空');
+    saveCookies({ clear: true }, '凭证已清空');
   });
 
   /* ---------- AI Config ---------- */
@@ -712,13 +860,68 @@
     renderHistory();
   });
 
-  document.querySelectorAll('[data-quick]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      keyword.value = btn.dataset.quick;
-      keywordClear.hidden = false;
-      doSearch();
+  const QUICK_POOL = [
+    '周杰伦', '陈奕迅', '王菲', '方大同', '陶喆', '孙燕姿',
+    '林俊杰', '蔡健雅', '张国荣', '邓丽君', '李宗盛', '五月天',
+    '万能青年旅店', '草东没有派对', '告五人', '新裤子', '伍佰', '许巍',
+    '坂本龙一', '久石让', '肖邦', '德彪西', '巴赫', 'Max Richter',
+    'Hans Zimmer', '宇多田光', '米津玄师', 'RADWIMPS', 'Daft Punk', 'Nujabes',
+    'Norah Jones', 'Miles Davis', 'Bill Evans', 'Radiohead', 'Coldplay', 'Tame Impala',
+  ];
+  const quickLinksEl = $('quickLinks');
+  function pickRandomQuick(count = 3) {
+    const arr = [...QUICK_POOL];
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr.slice(0, count);
+  }
+  const REROLL_SVG =
+    '<svg class="reroll-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    + '<path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>';
+  let quickRerollBtn = null;
+  let rerollTimer = 0;
+
+  function ensureQuickReroll() {
+    if (quickRerollBtn) return quickRerollBtn;
+    quickRerollBtn = document.createElement('button');
+    quickRerollBtn.type = 'button';
+    quickRerollBtn.className = 'btn-link quick-reroll';
+    quickRerollBtn.innerHTML = `${REROLL_SVG}<span>换一组</span>`;
+    quickRerollBtn.addEventListener('click', () => {
+      clearTimeout(rerollTimer);
+      quickRerollBtn.classList.remove('spinning');
+      void quickRerollBtn.offsetWidth;
+      quickRerollBtn.classList.add('spinning');
+      rerollTimer = setTimeout(() => quickRerollBtn.classList.remove('spinning'), 380);
+      renderQuickLinks(true);
     });
-  });
+    return quickRerollBtn;
+  }
+
+  function renderQuickLinks(animate = false) {
+    if (!quickLinksEl) return;
+    const reroll = ensureQuickReroll();
+    quickLinksEl.querySelectorAll('.quick-artist').forEach((el) => el.remove());
+    const frag = document.createDocumentFragment();
+    pickRandomQuick(3).forEach((name, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-outline btn-sm quick-artist' + (animate ? ' quick-enter' : '');
+      if (animate) btn.style.setProperty('--q-delay', `${idx * 45}ms`);
+      btn.textContent = name;
+      btn.addEventListener('click', () => {
+        keyword.value = name;
+        keywordClear.hidden = false;
+        doSearch();
+      });
+      frag.appendChild(btn);
+    });
+    quickLinksEl.insertBefore(frag, reroll.parentNode === quickLinksEl ? reroll : null);
+    if (reroll.parentNode !== quickLinksEl) quickLinksEl.appendChild(reroll);
+  }
+  renderQuickLinks(false);
 
   /* ---------- Search & Streaming Console ---------- */
   const searchBtn = $('searchBtn');
@@ -726,6 +929,7 @@
   const consoleStatus = $('consoleStatus');
   const consoleBar = $('consoleBar');
   const consoleBody = $('consoleBody');
+  const consoleCollapse = $('consoleCollapse');
   const consoleToggle = $('consoleToggle');
   const resultsEl = $('results');
   const batchBar = $('batchBar');
@@ -745,11 +949,18 @@
   let previewOnly = false;
   const selectedIds = new Set();
 
+  function setCollapseOpen(collapseEl, toggleBtn, open, openLabel, closedLabel) {
+    collapseEl.classList.toggle('open', open);
+    collapseEl.setAttribute('aria-hidden', String(!open));
+    toggleBtn.setAttribute('aria-expanded', String(open));
+    const lbl = toggleBtn.querySelector('.toggle-label');
+    if (lbl) lbl.textContent = open ? openLabel : closedLabel;
+    else toggleBtn.textContent = open ? openLabel : closedLabel;
+  }
+
   consoleToggle.addEventListener('click', () => {
-    const open = consoleBody.hidden;
-    consoleBody.hidden = !open;
-    consoleToggle.textContent = open ? '收起日志' : '展开日志';
-    consoleToggle.setAttribute('aria-expanded', String(open));
+    const open = !consoleCollapse.classList.contains('open');
+    setCollapseOpen(consoleCollapse, consoleToggle, open, '收起日志', '展开日志');
   });
 
   function logLine(target, text, cls = '') {
@@ -816,7 +1027,8 @@
     }
 
     const filtered = previewOnly ? allRawResults.filter((r) => r.previewable) : allRawResults;
-    const ordered = [...filtered].sort((a, b) => sizeToBytes(b.file_size) - sizeToBytes(a.file_size));
+    const ordered = [...filtered].sort((a, b) =>
+      qualityRank(a) - qualityRank(b) || sizeToBytes(b.file_size) - sizeToBytes(a.file_size));
     currentResults = ordered;
     const validIds = new Set(ordered.map((r) => r.id));
     for (const id of [...selectedIds]) {
@@ -837,15 +1049,19 @@
       const row = document.createElement('div');
       const isCur = Boolean(currentSong && currentSong.id === r.id);
       row.className = 'result-row'
+        + (idx < 14 ? ' row-enter' : '')
         + (selectedIds.has(r.id) ? ' picked' : '')
         + (isCur ? ' is-current' + (!audioEl.paused ? ' is-playing' : '') : '');
+      if (idx < 14) row.style.setProperty('--row-delay', `${idx * 24}ms`);
       row.dataset.id = r.id;
 
       const artist = String(r.singers || '').trim();
       const album = String(r.album || '').trim();
       const duration = String(r.duration || '').trim();
       const ext = String(r.ext || '').replace(/^\./, '').toUpperCase();
-      const size = String(r.file_size || '').trim();
+      const size = fmtSize(r.file_size);
+      const sizeBytes = sizeToBytes(r.file_size);
+      const sizeTitle = sizeBytes >= 0 ? `${Math.round(sizeBytes)} bytes` : '';
       const lossless = LOSSLESS_EXTS.has(ext);
 
       const metaParts = [
@@ -853,7 +1069,7 @@
         album ? `<span>${escapeHtml(album)}</span>` : '',
         duration ? `<span class="mono-num">${escapeHtml(duration)}</span>` : '',
         ext ? `<span class="mono-num${lossless ? ' lossless' : ''}">${escapeHtml(ext)}</span>` : '',
-        size ? `<span class="mono-num">${escapeHtml(size)}</span>` : '',
+        size ? `<span class="mono-num" title="${escapeHtml(sizeTitle)}">${escapeHtml(size)}</span>` : '',
       ].filter(Boolean).join('<span aria-hidden="true">·</span>');
 
       const artTag = r.previewable ? 'button' : 'div';
@@ -963,23 +1179,34 @@
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const raw = buf.slice(0, idx).trim();
-        buf = buf.slice(idx + 1);
-        if (!raw) continue;
-        let evt = null;
-        try { evt = JSON.parse(raw); } catch { continue; }
-        if (evt) onEvent(evt);
+    const handle = (raw) => {
+      if (!raw) return;
+      let evt = null;
+      try { evt = JSON.parse(raw); } catch { return; }
+      if (evt) onEvent(evt);
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          handle(raw);
+        }
       }
+      buf += decoder.decode();
+      handle(buf.trim());
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
     }
   }
 
   async function doSearch() {
+    if (searching) return;
     const kw = keyword.value.trim();
     if (!kw) { showToast('请输入搜索关键词', 'warn'); return; }
     if (!selectedSources.size) { showToast('请至少选择一个音乐来源', 'warn'); return; }
@@ -992,9 +1219,7 @@
     searchBtn.textContent = '搜索中…';
     consoleCard.hidden = false;
     consoleBody.innerHTML = '';
-    consoleBody.hidden = true;
-    consoleToggle.textContent = '展开日志';
-    consoleToggle.setAttribute('aria-expanded', 'false');
+    setCollapseOpen(consoleCollapse, consoleToggle, false, '收起日志', '展开日志');
     consoleBar.style.width = '0%';
     consoleStatus.textContent = '准备中…';
     progTotal = 0;
@@ -1084,6 +1309,7 @@
   const dlEmpty = $('dlEmpty');
   const dlClearDone = $('dlClearDone');
   const dlRawLog = $('dlRawLog');
+  const dlLogCollapse = $('dlLogCollapse');
   const dlLogToggle = $('dlLogToggle');
   const dlLogCount = $('dlLogCount');
   const navDlCount = $('navDlCount');
@@ -1116,10 +1342,8 @@
   }
 
   dlLogToggle.addEventListener('click', () => {
-    const open = dlRawLog.hidden;
-    dlRawLog.hidden = !open;
-    dlLogToggle.textContent = open ? '隐藏日志' : '显示日志';
-    dlLogToggle.setAttribute('aria-expanded', String(open));
+    const open = !dlLogCollapse.classList.contains('open');
+    setCollapseOpen(dlLogCollapse, dlLogToggle, open, '隐藏日志', '显示日志');
   });
 
   dlClearDone.addEventListener('click', resetDownloads);
@@ -1220,10 +1444,14 @@
       });
     });
     dupMask.hidden = false;
+    void dupMask.offsetWidth;
+    dupMask.classList.add('open');
   }
 
+  let dupCloseTimer = 0;
   function closeDupModal(mode) {
-    dupMask.hidden = true;
+    clearTimeout(dupCloseTimer);
+    dupMask.classList.remove('open');
     const out = dupState.rows.map((r, i) => {
       const row = dupList.querySelector(`.dup-row[data-i="${i}"]`);
       return { song: r.song, keep: Boolean(row && row.querySelector('.dup-keep').checked) };
@@ -1231,6 +1459,7 @@
     const cb = dupState.resolve;
     dupState.resolve = null;
     dupState.rows = [];
+    dupCloseTimer = setTimeout(() => { dupMask.hidden = true; }, 220);
     if (cb) cb(mode === 'cancel' ? null : out);
   }
 
@@ -1257,6 +1486,7 @@
         .filter((s) => map.get(s.id)?.duplicate)
         .map((s) => ({ song: s, hits: map.get(s.id).hits }));
       if (!dups.length) return { proceed: songs, skipped: 0 };
+      if (dupState.resolve) closeDupModal('cancel');
       const choice = await new Promise((resolve) => {
         openDupModal(dups);
         dupState.resolve = resolve;
@@ -1270,6 +1500,8 @@
       return { proceed: songs, skipped: 0 };
     }
   }
+
+  let batchDownloading = false;
 
   async function downloadOne(song, btn) {
     const task = dlTasks.find((t) => t.id === song.id) || {
@@ -1285,6 +1517,9 @@
     if (!dlTasks.includes(task)) dlTasks.push(task);
     dlCurrentId = task.id;
     task.status = 'running';
+    task.pct = 0;
+    task.error = '';
+    task.stage = '准备中';
     renderDownloads();
 
     if (btn) {
@@ -1314,7 +1549,8 @@
           done = e;
         }
       });
-      const saved = done?.saved?.[0];
+      if (!done) throw new Error('下载流意外结束');
+      const saved = done.saved?.[0];
       const fname = saved?.save_path ? String(saved.save_path).split(/[\\/]/).pop() : '';
       task.status = 'done';
       task.pct = 100;
@@ -1337,32 +1573,38 @@
   }
 
   async function downloadWithDuplicateCheck(songs, btn) {
-    const { proceed, skipped } = await resolveDuplicates(songs);
-    if (!proceed) return;
-    if (!proceed.length) {
-      showToast('已跳过全部重复歌曲', 'warn');
-      return;
-    }
-    resetDownloads();
-    proceed.forEach((s) => {
-      dlTasks.push({
-        id: s.id,
-        title: s.song_name || '(未知)',
-        artist: s.singers || '',
-        source: s.source || '',
-        status: 'queued',
-        pct: 0,
-        stage: '排队中',
-        error: '',
+    if (batchDownloading || playlistRunning) { showToast('已有下载任务进行中，请等待完成', 'warn'); return; }
+    batchDownloading = true;
+    try {
+      const { proceed, skipped } = await resolveDuplicates(songs);
+      if (!proceed) return;
+      if (!proceed.length) {
+        showToast('已跳过全部重复歌曲', 'warn');
+        return;
+      }
+      resetDownloads();
+      proceed.forEach((s) => {
+        dlTasks.push({
+          id: s.id,
+          title: s.song_name || '(未知)',
+          artist: s.singers || '',
+          source: s.source || '',
+          status: 'queued',
+          pct: 0,
+          stage: '排队中',
+          error: '',
+        });
       });
-    });
-    if (skipped) dlLog(`已跳过重复项 ${skipped} 首`, 'warn');
-    renderDownloads();
-    showToast(`已加入 ${proceed.length} 首到下载队列`);
-    if (proceed.length > 1) switchView('downloads');
-    for (const s of proceed) {
-      const card = [...resultsEl.querySelectorAll('.result-row')].find((el) => el.dataset.id === s.id);
-      await downloadOne(s, btn || card?.querySelector('.dl') || null);
+      if (skipped) dlLog(`已跳过重复项 ${skipped} 首`, 'warn');
+      renderDownloads();
+      showToast(`已加入 ${proceed.length} 首到下载队列`);
+      if (proceed.length > 1) switchView('downloads');
+      for (const s of proceed) {
+        const card = [...resultsEl.querySelectorAll('.result-row')].find((el) => el.dataset.id === s.id);
+        await downloadOne(s, btn || card?.querySelector('.dl') || null);
+      }
+    } finally {
+      batchDownloading = false;
     }
   }
 
@@ -1391,6 +1633,7 @@
     const isTxt = playlistSource.value === 'txt';
     playlistText.hidden = !isTxt;
     playlistUrl.hidden = isTxt;
+    updateSegmentedIndicator($('playlistSourceTabs'));
   }
 
   document.querySelectorAll('#playlistSourceTabs .seg-btn').forEach((btn) => {
@@ -1479,6 +1722,7 @@
 
   playlistDownload.addEventListener('click', async () => {
     if (playlistRunning || !playlistParsed) return;
+    if (batchDownloading) { showToast('已有下载任务进行中，请等待完成', 'warn'); return; }
     const source = playlistSource.value;
     const value = source === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
     if (!value) return;
@@ -1645,17 +1889,29 @@
     setPlayerArt(song);
     playerFill.style.width = '0%';
     playerTime.textContent = '0:00 / 0:00';
-    player.hidden = false;
+    clearTimeout(playerHideTimer);
+    if (player.hidden) {
+      player.hidden = false;
+      void player.offsetWidth;
+    }
+    player.classList.add('open');
     document.body.classList.add('has-player');
     syncPlayingRow();
     audioEl.src = `/api/stream?id=${encodeURIComponent(song.id)}`;
     try {
       await audioEl.play();
-    } catch {
+    } catch (err) {
+      // Ignore AbortError caused by quickly switching to another track
+      if (err && err.name === 'AbortError') return;
+      if (currentSong && currentSong.id === song.id && btn) {
+        btn.textContent = '试听';
+        btn.classList.remove('active');
+      }
       showToast('该结果暂时无法在线试听', 'warn');
     }
   }
 
+  let playerHideTimer = 0;
   playerPlay.addEventListener('click', () => {
     if (!audioEl.getAttribute('src')) return;
     if (audioEl.paused) audioEl.play().catch(() => {});
@@ -1664,9 +1920,12 @@
   playerClose.addEventListener('click', () => {
     audioEl.pause();
     audioEl.removeAttribute('src');
-    player.hidden = true;
-    player.classList.remove('playing');
-    document.body.classList.remove('has-player');
+    player.classList.remove('playing', 'open');
+    document.body.classList.remove('has-player', 'is-playing');
+    clearTimeout(playerHideTimer);
+    playerHideTimer = setTimeout(() => {
+      if (!player.classList.contains('open')) player.hidden = true;
+    }, 340);
     setPlayerArt(null);
     currentSong = null;
     resetPreviewBtn();
@@ -1713,28 +1972,41 @@
   });
   playerTrack.addEventListener('pointercancel', () => { seeking = false; });
 
+  const setPlayingState = (on) => {
+    player.classList.toggle('playing', on);
+    document.body.classList.toggle('is-playing', on);
+  };
+
   audioEl.addEventListener('error', () => {
     if (!audioEl.getAttribute('src')) return;
-    player.classList.remove('playing');
+    setPlayingState(false);
     if (currentBtn) {
       currentBtn.textContent = '试听';
       currentBtn.classList.remove('active');
     }
     syncPlayingRow();
-    showToast('音频加载失败，可能受版权或地区限制', 'warn');
+    showToast('音频加载失败，可能受版权或节点限制（iTunes 试听最快）', 'warn');
+  });
+  audioEl.addEventListener('waiting', () => {
+    if (currentBtn && !audioEl.paused) currentBtn.textContent = '缓冲中';
+  });
+  audioEl.addEventListener('playing', () => {
+    setPlayingState(true);
+    if (currentBtn) { currentBtn.textContent = '暂停'; currentBtn.classList.add('active'); }
+    syncPlayingRow();
   });
   audioEl.addEventListener('play', () => {
-    player.classList.add('playing');
+    setPlayingState(true);
     if (currentBtn) { currentBtn.textContent = '暂停'; currentBtn.classList.add('active'); }
     syncPlayingRow();
   });
   audioEl.addEventListener('pause', () => {
-    player.classList.remove('playing');
+    setPlayingState(false);
     if (currentBtn) currentBtn.textContent = '试听';
     syncPlayingRow();
   });
   audioEl.addEventListener('ended', () => {
-    player.classList.remove('playing');
+    setPlayingState(false);
     playerFill.style.width = '0%';
     if (currentBtn) currentBtn.textContent = '试听';
     syncPlayingRow();
@@ -1784,10 +2056,22 @@
   setInterval(checkHealth, 30000);
 
   const hash = location.hash;
-  if (hash === '#playlist') switchView('playlist');
-  else if (hash === '#downloads') switchView('downloads');
+  if (hash === '#playlist') switchView('playlist', { silent: true, immediate: true });
+  else if (hash === '#downloads') switchView('downloads', { silent: true, immediate: true });
   else if (hash === '#bg' || hash === '#cookie' || hash === '#ai') {
-    switchView('settings');
+    switchView('settings', { silent: true, immediate: true });
     showSettingsTab(hash.slice(1));
+  } else {
+    triggerEnterClass(VIEWS.search, 'enter-fade');
+  }
+  requestAnimationFrame(() => {
+    updateNavIndicator(true);
+    updateAllSegmentedIndicators(true);
+  });
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      updateNavIndicator(true);
+      updateAllSegmentedIndicators(true);
+    });
   }
 })();

@@ -1,17 +1,102 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
 
 import * as playlist from './lib/playlist.js';
 import * as translator from './lib/translator.js';
-import {
-  CREDENTIAL_SOURCES,
-  QUARK_SOURCES,
-  REGISTERED_SOURCES,
-  searchBySource,
-} from './lib/sources.js';
+import { REGISTERED_SOURCES, searchBySource } from './lib/sources.js';
+import { getRemoteBase, isRemoteEnabled, proxyBinary, proxyNdjson, remoteRequest, setRemoteBase } from './lib/remote.js';
+import { startLocalBackend } from './lib/backend.js';
+
+const SAFE_REDIRECTS = 5;
+const ACTIVE_DOWNLOADS = new Set();
+let REMOTE_SOURCES = [];
+
+function isRemoteSong(song) {
+  return Boolean(song && song._remote);
+}
+
+function cacheRemoteResults(results) {
+  if (!Array.isArray(results)) return [];
+  const out = [];
+  for (const item of results) {
+    if (!item || !item.id) continue;
+    SEARCH_CACHE.set(item.id, {
+      source: item.source,
+      song_name: item.song_name,
+      singers: item.singers,
+      album: item.album,
+      ext: item.ext,
+      file_size: item.file_size,
+      duration: item.duration,
+      cover_url: item.cover_url,
+      isrc: item.isrc,
+      _remote: true,
+      _remoteId: item.id,
+      protocol: 'HTTP',
+      download_url: `${getRemoteBase()}/api/stream?id=${encodeURIComponent(item.id)}`,
+    });
+    out.push(item);
+  }
+  return out;
+}
+
+async function loadRemoteSources() {
+  if (!isRemoteEnabled()) return REGISTERED_SOURCES;
+  if (REMOTE_SOURCES.length) return REMOTE_SOURCES;
+  try {
+    const r = await remoteRequest('/api/sources');
+    if (r.ok && Array.isArray(r.data?.sources)) {
+      REMOTE_SOURCES = r.data.sources.filter((s) => typeof s === 'string');
+    }
+  } catch {
+    REMOTE_SOURCES = [];
+  }
+  return REMOTE_SOURCES.length ? REMOTE_SOURCES : REGISTERED_SOURCES;
+}
+
+function writeFileAtomic(filePath, data, options = {}) {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data, { encoding: 'utf8', ...options });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+// Fetch an upstream URL after validating every hop against loopback/private networks.
+export async function fetchUpstreamSafe(rawUrl, options = {}) {
+  let url = String(rawUrl || '');
+  let target;
+  try {
+    target = await translator.validateEndpointUrl(url);
+  } catch (err) {
+    throw new Error(`上游地址不安全：${err.message || err}`);
+  }
+  for (let hop = 0; hop <= SAFE_REDIRECTS; hop += 1) {
+    const resp = await fetch(target, { ...options, redirect: 'manual' });
+    if (resp.status < 300 || resp.status >= 400 || !resp.headers.get('location')) return resp;
+    if (hop === SAFE_REDIRECTS) {
+      if (resp.body) await resp.body.cancel().catch(() => {});
+      throw new Error('上游重定向次数过多');
+    }
+    const next = new URL(resp.headers.get('location'), target).toString();
+    if (resp.body) await resp.body.cancel().catch(() => {});
+    url = next;
+    target = await translator.validateEndpointUrl(url);
+  }
+  throw new Error('上游重定向次数过多');
+}
+
+function downloadKey(song) {
+  return `${String(song.song_name || '').toLowerCase()}\u0000${String(song.singers || '').toLowerCase()}\u0000${String(song.ext || '').toLowerCase()}`;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,13 +104,13 @@ const __dirname = path.dirname(__filename);
 const STATIC_DIR = path.join(__dirname, 'public', 'static');
 const OUTPUT_DIR = path.resolve(process.env.MUSICDL_OUTPUT || path.join(__dirname, 'downloads'));
 const CACHE_DIR = path.resolve(process.env.MUSICDL_CACHE || path.join(__dirname, '.cache'));
-const HOST = process.env.MUSICDL_HOST || '0.0.0.0';
+const HOST = process.env.MUSICDL_HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || process.env.MUSICDL_PORT || 3000);
 const SEARCH_TIMEOUT_MS = Number(process.env.MUSICDL_SEARCH_TIMEOUT || 120) * 1000;
 const PLAYLIST_TRACK_TIMEOUT_MS = Number(process.env.MUSICDL_PLAYLIST_TRACK_TIMEOUT || 180) * 1000;
+const MAX_COVER_BYTES = 4 * 1024 * 1024;
 
 const CREDENTIALS_FILE = path.join(CACHE_DIR, 'credentials.json');
-const QUALITY_INDEX_FILE = path.join(CACHE_DIR, 'quality-index.json');
 const SEARCH_CACHE_MAX = 600;
 const AUDIO_EXTS = new Set([
   '.mp3', '.flac', '.m4a', '.mp4', '.m4b', '.aac', '.wav',
@@ -115,77 +200,58 @@ function loadCredentials() {
   return { quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } };
 }
 
-function saveCredentials(obj) {
-  const sources = {};
+function maskSecret(value) {
+  const s = String(value || '');
+  if (!s) return '';
+  return s.length > 8 ? `${s.slice(0, 4)}…${s.slice(-4)}` : '已设置';
+}
+
+function saveCredentials(obj, old = loadCredentials()) {
+  if (obj?.clear) {
+    const empty = { quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } };
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    writeFileAtomic(CREDENTIALS_FILE, JSON.stringify(empty, null, 2), { mode: 0o600 });
+    return empty;
+  }
+  const sources = { ...old.sources };
   for (const [k, v] of Object.entries(obj?.sources || {})) {
     const s = String(v || '').trim();
     if (s) sources[k] = s;
+    else delete sources[k];
   }
+  const has = (key) => Object.prototype.hasOwnProperty.call(obj || {}, key);
   const oq = obj?.qq_official && typeof obj.qq_official === 'object' ? obj.qq_official : {};
   const data = {
-    quark: String(obj?.quark || '').trim(),
+    quark: has('quark') ? String(obj.quark || '').trim() : old.quark,
     sources,
     qq_official: {
-      enabled: Boolean(oq.enabled),
-      cookie: String(oq.cookie || '').trim(),
+      enabled: 'enabled' in oq ? Boolean(oq.enabled) : old.qq_official.enabled,
+      cookie: 'cookie' in oq ? String(oq.cookie || '').trim() : old.qq_official.cookie,
     },
   };
   fs.mkdirSync(CACHE_DIR, { recursive: true });
-  fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(data, null, 2), 'utf8');
+  writeFileAtomic(CREDENTIALS_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
   return data;
 }
 
-function discoverUnavailable(creds = loadCredentials()) {
-  const unavail = {};
-  if (!creds.quark) {
-    for (const s of QUARK_SOURCES) {
-      unavail[s] = 'quark_parser_config is not configured';
-    }
-  }
-  for (const [s, reason] of Object.entries(CREDENTIAL_SOURCES)) {
-    if (!creds.sources[s]) {
-      unavail[s] = reason;
-    }
-  }
-  return unavail;
-}
-
-function availableSources(creds = loadCredentials()) {
-  const unavail = discoverUnavailable(creds);
-  return REGISTERED_SOURCES.filter((s) => !(s in unavail));
-}
-
-function credentialHint(reason) {
-  const r = String(reason || '');
-  if (r.includes('quark_parser_config')) return '需要夸克网盘 Cookie';
-  if (r.includes('session')) return '会话字段格式不对';
-  if (r.includes('cookies are not configured')) return '需要该平台登录 Cookie';
-  return '需要额外凭证';
+function availableSources() {
+  return REGISTERED_SOURCES;
 }
 
 function credentialsPayload() {
   const creds = loadCredentials();
-  const unavail = discoverUnavailable(creds);
-  const quarkSlots = [];
-  const slots = [];
-  for (const name of REGISTERED_SOURCES) {
-    if (!(name in unavail)) continue;
-    const item = {
-      name,
-      reason: unavail[name],
-      hint: credentialHint(unavail[name]),
-      value: creds.sources[name] || '',
-    };
-    if (unavail[name].includes('quark_parser_config')) quarkSlots.push(item);
-    else slots.push(item);
-  }
   return {
-    quark: creds.quark,
-    quark_slots: quarkSlots,
-    slots,
-    unavailable_total: Object.keys(unavail).length,
-    quark_scope: QUARK_SOURCES.length,
-    qq_official: creds.qq_official,
+    quark: maskSecret(creds.quark),
+    quark_set: Boolean(creds.quark),
+    quark_slots: [],
+    slots: [],
+    unavailable_total: 0,
+    quark_scope: 0,
+    qq_official: {
+      enabled: creds.qq_official.enabled,
+      cookie: maskSecret(creds.qq_official.cookie),
+      cookie_set: Boolean(creds.qq_official.cookie),
+    },
   };
 }
 
@@ -197,20 +263,20 @@ function aiPayload() {
   const safe = { ...cfg };
   const key = String(safe.api_key || '');
   safe.api_key_set = Boolean(key);
-  safe.api_key = key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key ? '已设置' : '';
+  safe.api_key = maskSecret(key);
   return { config: safe, target_langs: translator.TARGET_LANGS };
 }
 
 // ---------------------------------------------------------------------------
 // Library indexing & duplicate checking
 // ---------------------------------------------------------------------------
-function normText(s) {
+export function normText(s) {
   return String(s || '')
     .normalize('NFKC')
     .toLowerCase()
     .replace(/[(（\[【].*?[)）\]】]/g, ' ')
     .replace(/[\s\u3000]+/g, ' ')
-    .replace(/[!-/:-@[-`{-~·・、，。！？；：“”‘’《》〈〉「」]/g, ' ')
+    .replace(/[!-,.-@[-^`{-~-·・、，。！？；：“”‘’《》〈〉「」]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -268,7 +334,7 @@ function buildLibraryIndex() {
   return items;
 }
 
-function conflictsFor(song, item) {
+export function conflictsFor(song, item) {
   const wantTitle = normText(song.song_name || song.name);
   const wantArtist = normText(song.singers || song.artist);
   const wantAlbum = normText(song.album);
@@ -311,19 +377,6 @@ function conflictsFor(song, item) {
   return conf;
 }
 
-function qualitySummary() {
-  const lib = buildLibraryIndex();
-  const counts = { true_lossless: 0, lossy_transcoded: 0, lossy: 0, unknown: 0 };
-  for (const item of lib) {
-    if (['.flac', '.wav', '.ape', '.aiff', '.aif', '.dsf'].includes(item.ext)) {
-      counts.unknown += 1;
-    } else {
-      counts.lossy += 1;
-    }
-  }
-  return { total: lib.length, counts, index: QUALITY_INDEX_FILE };
-}
-
 // ---------------------------------------------------------------------------
 // NDJSON helper
 // ---------------------------------------------------------------------------
@@ -344,16 +397,41 @@ function initNdjson(res) {
   };
 }
 
+async function readBodyLimited(body, limit) {
+  const reader = body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error('响应内容过大');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
 // ---------------------------------------------------------------------------
 // Audio download helper (safe filename, bounded path, streaming progress)
 // ---------------------------------------------------------------------------
-async function downloadSongToDisk(song, onProgress) {
+async function downloadSongToDisk(song, onProgress, externalSignal) {
   if (!isPreviewable(song)) {
     throw new Error('该来源暂不支持在 Node.js 环境直接下载（缺少直链音频地址）');
   }
+  const key = downloadKey(song);
+  if (ACTIVE_DOWNLOADS.has(key)) {
+    const err = new Error('同一首歌正在下载中，请稍候');
+    err.status = 409;
+    throw err;
+  }
+  ACTIVE_DOWNLOADS.add(key);
   const title = safeFilename(song.song_name || 'unknown');
   const artist = safeFilename(song.singers || '');
-  const ext = `.${String(song.ext || 'mp3').replace(/^\./, '').toLowerCase()}`;
+  const rawExt = String(song.ext || 'mp3').replace(/^\./, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const ext = `.${rawExt || 'mp3'}`;
   const base = artist ? `${title}_${artist}` : title;
   let dest = path.join(OUTPUT_DIR, `${base}${ext}`);
   let n = 1;
@@ -363,62 +441,68 @@ async function downloadSongToDisk(song, onProgress) {
   }
   const resolvedDest = path.resolve(dest);
   if (!resolvedDest.startsWith(OUTPUT_DIR + path.sep)) {
+    ACTIVE_DOWNLOADS.delete(key);
     throw new Error('非法输出路径');
   }
+  const tmpDest = `${resolvedDest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.part`;
 
   const headers = { 'User-Agent': 'Mozilla/5.0', ...(song.default_download_headers || {}) };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120000);
+  const timeoutTimer = setTimeout(() => controller.abort(), 120000);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  let created = false;
   try {
-    const resp = await fetch(song.download_url, { headers, signal: controller.signal });
+    const resp = isRemoteSong(song)
+      ? await fetch(song.download_url, { headers, signal: controller.signal })
+      : await fetchUpstreamSafe(song.download_url, { headers, signal: controller.signal });
     if (!resp.ok || !resp.body) {
       throw new Error(`HTTP ${resp.status}`);
     }
-    const total = Number(resp.headers.get('content-length') || 0) || playlist.parseSizeBytes(song.file_size);
-    const out = fs.createWriteStream(resolvedDest);
-    let received = 0;
-    const reader = resp.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      received += value.byteLength;
-      out.write(Buffer.from(value));
-      if (onProgress) {
-        const pct = total > 0 ? 18 + Math.floor(Math.min(received / total, 1) * 60) : 45;
-        const text =
-          total > 0
-            ? `下载中 ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`
-            : `下载中 ${(received / 1048576).toFixed(1)} MB`;
-        onProgress(pct, text);
-      }
+    const ctype = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (/^(text\/|application\/(?:json|xml|xhtml\+xml))/i.test(ctype)) {
+      await resp.body.cancel().catch(() => {});
+      throw new Error('上游返回非音频内容');
     }
-    await new Promise((resolve, reject) => {
-      out.end();
-      out.on('finish', resolve);
-      out.on('error', reject);
+    const total = Number(resp.headers.get('content-length') || 0) || playlist.parseSizeBytes(song.file_size);
+    let received = 0;
+    const progress = new Transform({
+      transform(chunk, _enc, done) {
+        received += chunk.length;
+        if (onProgress) {
+          const pct = total > 0 ? 18 + Math.floor(Math.min(received / total, 1) * 60) : 45;
+          const text =
+            total > 0
+              ? `下载中 ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB`
+              : `下载中 ${(received / 1048576).toFixed(1)} MB`;
+          onProgress(pct, text);
+        }
+        done(null, chunk);
+      },
     });
+    await pipeline(Readable.fromWeb(resp.body), progress, fs.createWriteStream(tmpDest));
+    fs.renameSync(tmpDest, resolvedDest);
+    created = true;
     return {
       song_name: song.song_name,
       save_path: resolvedDest,
-      quality: {
-        verdict: ['.flac', '.wav', '.ape', '.aiff', '.aif', '.dsf'].includes(ext) ? 'unknown' : 'lossy',
-        reason: 'Node.js 运行时未启用 FFT 频谱检测',
-      },
-      lyrics_embedded: false,
-      cover_embedded: false,
-      tags_written: [],
       source: song.source,
-      translated: false,
     };
   } catch (err) {
+    const toRemove = created ? resolvedDest : tmpDest;
     try {
-      if (fs.existsSync(resolvedDest)) fs.unlinkSync(resolvedDest);
+      if (fs.existsSync(toRemove)) fs.unlinkSync(toRemove);
     } catch {
       // ignore cleanup errors
     }
     throw err;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timeoutTimer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    ACTIVE_DOWNLOADS.delete(key);
   }
 }
 
@@ -453,13 +537,32 @@ app.get(['/', '/index.html'], (_req, res) => {
 });
 
 // Health & metadata
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
+  if (!isRemoteEnabled()) {
+    return res.json({
+      ready: true,
+      sources: REGISTERED_SOURCES.length,
+      output_dir: OUTPUT_DIR,
+      error: null,
+      search_engine: 'local',
+      soulseek: {
+        available: false,
+        reason: 'Soulseek P2P source is disabled in Node.js web runtime',
+      },
+    });
+  }
+  let remoteHealth = null;
+  try {
+    const r = await remoteRequest('/api/health');
+    if (r.ok) remoteHealth = r.data;
+  } catch {}
   res.json({
-    ready: true,
-    sources: REGISTERED_SOURCES.length,
+    ready: Boolean(remoteHealth?.ready),
+    sources: REMOTE_SOURCES.length || remoteHealth?.sources || 0,
     output_dir: OUTPUT_DIR,
-    error: null,
-    quality: qualitySummary(),
+    error: remoteHealth ? null : `本地搜索后端不可用：${getRemoteBase()}`,
+    search_engine: 'remote',
+    remote: remoteHealth,
     soulseek: {
       available: false,
       reason: 'Soulseek P2P source is disabled in Node.js web runtime',
@@ -467,34 +570,22 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/quality/status', (_req, res) => {
-  res.json(qualitySummary());
-});
-
-app.post('/api/quality/scan', (_req, res) => {
-  const lib = buildLibraryIndex();
-  const summary = { true_lossless: 0, lossy_transcoded: 0, lossy: 0, unknown: 0 };
-  const results = lib.map((item) => {
-    const verdict = ['.flac', '.wav', '.ape', '.aiff', '.aif', '.dsf'].includes(item.ext)
-      ? 'unknown'
-      : 'lossy';
-    summary[verdict] += 1;
-    return {
-      path: item.path,
-      filename: item.filename,
-      verdict,
-      reason: 'Node.js 运行时未启用 FFT 频谱检测',
-    };
-  });
-  res.json({ results, summary, index: QUALITY_INDEX_FILE, output_dir: OUTPUT_DIR });
-});
-
-app.get('/api/sources', (_req, res) => {
-  const creds = loadCredentials();
-  const unavail = discoverUnavailable(creds);
+app.get('/api/sources', async (_req, res) => {
+  if (!isRemoteEnabled()) {
+    return res.json({
+      sources: REGISTERED_SOURCES,
+      unavailable: {},
+      soulseek: {
+        available: false,
+        reason: 'Soulseek P2P source is disabled in Node.js web runtime',
+      },
+    });
+  }
+  const sources = await loadRemoteSources();
   res.json({
-    sources: REGISTERED_SOURCES.filter((s) => !(s in unavail)),
-    unavailable: unavail,
+    sources,
+    unavailable: {},
+    remote: getRemoteBase(),
     soulseek: {
       available: false,
       reason: 'Soulseek P2P source is disabled in Node.js web runtime',
@@ -508,16 +599,10 @@ app.get('/api/cookies', (_req, res) => {
 });
 
 app.post('/api/cookies', (req, res) => {
-  const body = req.body || {};
-  const creds = saveCredentials({
-    quark: body.quark || '',
-    sources: body.sources || {},
-    qq_official: body.qq_official || {},
-  });
-  const unavail = discoverUnavailable(creds);
+  saveCredentials(req.body || {});
   const payload = credentialsPayload();
-  payload.available = REGISTERED_SOURCES.filter((s) => !(s in unavail)).length;
-  payload.unavailable = Object.keys(unavail).length;
+  payload.available = REGISTERED_SOURCES.length;
+  payload.unavailable = 0;
   res.json(payload);
 });
 
@@ -562,6 +647,11 @@ app.get('/api/stream', async (req, res) => {
   if (!song) {
     return res.status(404).json({ error: '结果已过期，请重新搜索' });
   }
+  if (isRemoteSong(song)) {
+    const headers = {};
+    if (req.headers.range) headers.Range = String(req.headers.range);
+    return proxyBinary(req, res, `/api/stream?id=${encodeURIComponent(rid)}`, { headers });
+  }
   if (!isPreviewable(song)) {
     return res.status(400).json({ error: '该结果不支持在线试听（非直接音频地址或为 HLS 流）' });
   }
@@ -582,10 +672,15 @@ app.get('/api/stream', async (req, res) => {
 
   const controller = new AbortController();
   const connectTimer = setTimeout(() => controller.abort(), 8000);
+  const onClose = () => {
+    if (res.writableFinished) return;
+    clearTimeout(connectTimer);
+    controller.abort();
+  };
+  res.on('close', onClose);
   try {
-    let upstream = await fetch(targetUrl, {
+    let upstream = await fetchUpstreamSafe(targetUrl, {
       headers,
-      redirect: 'follow',
       signal: controller.signal,
     });
     // If cached signed redirect URL expired/failed, retry once against the original source URL
@@ -593,9 +688,8 @@ app.get('/api/stream', async (req, res) => {
       song._resolvedStreamUrl = null;
       song._resolvedStreamExp = 0;
       if (upstream.body) await upstream.body.cancel().catch(() => {});
-      upstream = await fetch(song.download_url, {
+      upstream = await fetchUpstreamSafe(song.download_url, {
         headers,
-        redirect: 'follow',
         signal: controller.signal,
       });
     }
@@ -646,11 +740,13 @@ app.get('/api/stream', async (req, res) => {
     });
     stream.pipe(res);
   } catch (err) {
-    clearTimeout(connectTimer);
     if (!res.headersSent) {
       const msg = err.name === 'AbortError' ? '音频节点响应超时，请试听其他结果' : `音频流代理失败：${err.message || err}`;
       res.status(502).json({ error: msg });
     }
+  } finally {
+    res.off('close', onClose);
+    clearTimeout(connectTimer);
   }
 });
 
@@ -664,24 +760,28 @@ app.get('/api/cover', async (req, res) => {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     return res.status(404).json({ error: '该结果没有封面' });
   }
+  if (isRemoteSong(song)) {
+    return proxyBinary(req, res, `/api/cover?id=${encodeURIComponent(rid)}`, { timeoutMs: 15000 });
+  }
   const headers = { 'User-Agent': 'Mozilla/5.0' };
   const ref = song.default_download_headers?.Referer;
   if (ref) headers.Referer = ref;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const upstream = await fetch(url, { headers, signal: controller.signal });
-    if (!upstream.ok) {
+    const upstream = await fetchUpstreamSafe(url, { headers, signal: controller.signal });
+    if (!upstream.ok || !upstream.body) {
       return res.status(502).json({ error: `封面获取失败：HTTP ${upstream.status}` });
-    }
-    const buf = Buffer.from(await upstream.arrayBuffer());
-    if (!buf.length || buf.length > 4 * 1024 * 1024) {
-      return res.status(502).json({ error: '封面内容无效' });
     }
     let ctype = (upstream.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
     if (ctype === 'image/jpg') ctype = 'image/jpeg';
     if (!ctype.startsWith('image/')) {
+      await upstream.body.cancel().catch(() => {});
       return res.status(502).json({ error: '封面内容非图片' });
+    }
+    const buf = await readBodyLimited(upstream.body, MAX_COVER_BYTES);
+    if (!buf.length) {
+      return res.status(502).json({ error: '封面内容无效' });
     }
     res.setHeader('Content-Type', ctype);
     res.setHeader('Content-Length', String(buf.length));
@@ -701,6 +801,16 @@ app.post('/api/search', async (req, res) => {
   if (!keyword || !sources.length) {
     return res.status(400).json({ error: 'keyword 与 sources 均为必填' });
   }
+  if (isRemoteEnabled()) {
+    try {
+      const r = await remoteRequest('/api/search', { method: 'POST', body: { keyword, sources } });
+      if (!r.ok) return res.status(r.status || 502).json(r.data || { error: `远端搜索失败：HTTP ${r.status}` });
+      const results = cacheRemoteResults(r.data?.results || []);
+      return res.json({ ...r.data, results });
+    } catch (err) {
+      return res.status(502).json({ error: `远端搜索失败：${err.message || err}` });
+    }
+  }
   const creds = loadCredentials();
   const avail = availableSources(creds);
   const valid = sources.filter((s) => avail.includes(s));
@@ -712,13 +822,20 @@ app.post('/api/search', async (req, res) => {
   const errors = {};
   await Promise.all(
     valid.map(async (src) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
       try {
-        const songs = await searchBySource(src, keyword, creds);
+        const songs = await searchBySource(src, keyword, creds, { signal: controller.signal });
         for (const song of songs) {
           results.push(serializeSong(song, cacheSong(src, song)));
         }
       } catch (err) {
-        errors[src] = `${err.name || 'Error'}: ${err.message || err}`;
+        const message = controller.signal.aborted
+          ? `超时（${Math.round(SEARCH_TIMEOUT_MS / 1000)} 秒未返回）`
+          : `${err.name || 'Error'}: ${err.message || err}`;
+        errors[src] = message;
+      } finally {
+        clearTimeout(timer);
       }
     }),
   );
@@ -731,9 +848,22 @@ app.post('/api/search', async (req, res) => {
 
 // Search (NDJSON stream)
 app.post('/api/search/stream', async (req, res) => {
-  const emit = initNdjson(res);
   const keyword = String(req.body?.keyword || '').trim();
   const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
+  if (isRemoteEnabled()) {
+    if (!keyword || !sources.length) {
+      res.status(400).json({ error: 'keyword 与 sources 均为必填' });
+      return;
+    }
+    return proxyNdjson('/api/search/stream', { keyword, sources }, req, res, (evt) => {
+      if (evt.type === 'done_source' && Array.isArray(evt.results)) {
+        evt.results = cacheRemoteResults(evt.results);
+      } else if (evt.type === 'finished' && Array.isArray(evt.results)) {
+        evt.results = cacheRemoteResults(evt.results);
+      }
+    });
+  }
+  const emit = initNdjson(res);
   const creds = loadCredentials();
   const avail = availableSources(creds);
   const valid = sources.filter((s) => avail.includes(s));
@@ -752,46 +882,55 @@ app.post('/api/search/stream', async (req, res) => {
     emit({ type: 'start', source: s, text: `→ ${s}` });
   }
 
-  await Promise.all(
-    valid.map(async (src) => {
-      const st = Date.now();
-      let timeoutHandle;
-      try {
-        const timeoutPromise = new Promise((_, reject) => {
-          timeoutHandle = setTimeout(
-            () => reject(new Error(`超时（${Math.round(SEARCH_TIMEOUT_MS / 1000)} 秒未返回）`)),
-            SEARCH_TIMEOUT_MS,
-          );
-        });
-        const songs = await Promise.race([
-          searchBySource(src, keyword, creds, { qqOfficial: creds.qq_official.enabled }),
-          timeoutPromise,
-        ]);
-        clearTimeout(timeoutHandle);
-        const partial = songs.map((song) => serializeSong(song, cacheSong(src, song)));
-        allResults.push(...partial);
-        okSources += 1;
-        emit({
-          type: 'done_source',
-          source: src,
-          count: partial.length,
-          elapsed: Math.round((Date.now() - st) / 10) / 100,
-          results: partial,
-        });
-      } catch (err) {
-        clearTimeout(timeoutHandle);
-        const msg = err.message || String(err);
-        failed[src] = msg;
-        emit({
-          type: 'error_source',
-          source: src,
-          error: msg,
-          elapsed: Math.round((Date.now() - st) / 10) / 100,
-        });
-      }
-    }),
-  );
+  const controllers = [];
+  const onSearchClose = () => {
+    if (res.writableFinished) return;
+    controllers.forEach((c) => c.abort());
+  };
+  res.on('close', onSearchClose);
+  try {
+    await Promise.all(
+      valid.map(async (src) => {
+        const st = Date.now();
+        const controller = new AbortController();
+        controllers.push(controller);
+        const timeoutHandle = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+        try {
+          const songs = await searchBySource(src, keyword, creds, {
+            qqOfficial: creds.qq_official.enabled,
+            signal: controller.signal,
+          });
+          const partial = songs.map((song) => serializeSong(song, cacheSong(src, song)));
+          allResults.push(...partial);
+          okSources += 1;
+          emit({
+            type: 'done_source',
+            source: src,
+            count: partial.length,
+            elapsed: Math.round((Date.now() - st) / 10) / 100,
+            results: partial,
+          });
+        } catch (err) {
+          const msg = controller.signal.aborted
+            ? `超时（${Math.round(SEARCH_TIMEOUT_MS / 1000)} 秒未返回）`
+            : err.message || String(err);
+          failed[src] = msg;
+          emit({
+            type: 'error_source',
+            source: src,
+            error: msg,
+            elapsed: Math.round((Date.now() - st) / 10) / 100,
+          });
+        } finally {
+          clearTimeout(timeoutHandle);
+        }
+      }),
+    );
+  } finally {
+    res.off('close', onSearchClose);
+  }
 
+  if (res.writableEnded || res.destroyed) return;
   emit({
     type: 'finished',
     total: allResults.length,
@@ -862,7 +1001,8 @@ app.post('/api/download', async (req, res) => {
     const savedItem = await downloadSongToDisk(song);
     res.json({ saved: [savedItem], count: 1 });
   } catch (err) {
-    res.status(500).json({ error: `下载异常：${err.message || err}` });
+    const status = err.status || 500;
+    res.status(status).json({ error: status === 409 ? err.message : `下载异常：${err.message || err}` });
   }
 });
 
@@ -880,11 +1020,16 @@ app.post('/api/download/stream', async (req, res) => {
   emit({ type: 'phase', text: [title, artist].filter(Boolean).join(' — ') });
   emit({ type: 'progress', pct: 5, text: '准备' });
 
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableFinished) controller.abort();
+  };
+  res.on('close', onClose);
   try {
     emit({ type: 'progress', pct: 18, text: `开始下载（${song.file_size || '大小未知'}）` });
     const savedItem = await downloadSongToDisk(song, (pct, text) => {
       emit({ type: 'progress', pct, text });
-    });
+    }, controller.signal);
     emit({ type: 'progress', pct: 92, text: '收尾处理…' });
     emit({ type: 'log', text: `→ ${savedItem.save_path}` });
     emit({ type: 'progress', pct: 100, text: '完成' });
@@ -892,6 +1037,7 @@ app.post('/api/download/stream', async (req, res) => {
   } catch (err) {
     emit({ type: 'fatal', error: `下载失败：${err.message || err}` });
   } finally {
+    res.off('close', onClose);
     res.end();
   }
 });
@@ -941,13 +1087,15 @@ app.post('/api/playlist/download/stream', async (req, res) => {
   emit({ type: 'playlist', name: parsed.name, source, total: tracks.length, tracks });
 
   const creds = loadCredentials();
-  const avail = availableSources(creds);
+  const avail = isRemoteEnabled() ? await loadRemoteSources() : availableSources(creds);
   const pref = {
     qq: ['QQMusicClient'],
     netease: ['NeteaseMusicClient'],
     kugou: ['KugouMusicClient'],
   };
-  const fallback = ['NeteaseMusicClient', 'ITunesMusicClient', 'DeezerMusicClient', 'AudiusMusicClient'];
+  const fallback = isRemoteEnabled()
+    ? ['KuwoMusicClient', 'MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient']
+    : ['NeteaseMusicClient', 'ITunesMusicClient', 'DeezerMusicClient', 'AudiusMusicClient'];
   const sources = [...new Set([...(pref[source] || []), ...fallback])].filter((s) => avail.includes(s));
   if (!sources.length) {
     emit({ type: 'fatal', error: '没有可用的音乐来源' });
@@ -963,9 +1111,18 @@ app.post('/api/playlist/download/stream', async (req, res) => {
   let ok = 0;
   let failed = 0;
   let skipped = 0;
+  let aborted = false;
   const t0 = Date.now();
+  const batchController = new AbortController();
+  const onBatchClose = () => {
+    if (res.writableFinished) return;
+    aborted = true;
+    batchController.abort();
+  };
+  res.on('close', onBatchClose);
 
   for (let idx = 0; idx < tracks.length; idx += 1) {
+    if (aborted || res.destroyed || res.writableEnded) break;
     const t = tracks[idx];
     const label = t.raw_title || t.title || `第 ${idx + 1} 首`;
     emit({ type: 'track_start', index: idx, total: tracks.length, track: t, text: label });
@@ -979,12 +1136,45 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     const candidates = [];
     const errors = [];
     const deadline = Date.now() + PLAYLIST_TRACK_TIMEOUT_MS;
+    const trackController = new AbortController();
+    const onTrackClose = () => trackController.abort();
+    batchController.signal.addEventListener('abort', onTrackClose, { once: true });
+    const trackTimer = setTimeout(() => trackController.abort(), PLAYLIST_TRACK_TIMEOUT_MS);
 
     await Promise.all(
       sources.map(async (src) => {
-        if (Date.now() > deadline) return;
+        if (trackController.signal.aborted) return;
         try {
-          const songs = await searchBySource(src, keyword, creds, { qqOfficial: official, limit: 15 });
+          let songs;
+          if (isRemoteEnabled()) {
+            const r = await remoteRequest('/api/search', {
+              method: 'POST',
+              body: { keyword, sources: [src] },
+              signal: trackController.signal,
+            });
+            if (!r.ok) throw new Error(r.data?.error || `远端搜索失败：HTTP ${r.status}`);
+            songs = (r.data?.results || []).map((item) => ({
+              source: item.source,
+              song_name: item.song_name,
+              singers: item.singers,
+              album: item.album,
+              ext: item.ext,
+              file_size: item.file_size,
+              duration: item.duration,
+              cover_url: item.cover_url,
+              isrc: item.isrc,
+              protocol: 'HTTP',
+              download_url: `${getRemoteBase()}/api/stream?id=${encodeURIComponent(item.id)}`,
+              _remote: true,
+              _remoteId: item.id,
+            }));
+          } else {
+            songs = await searchBySource(src, keyword, creds, {
+              qqOfficial: official,
+              limit: 15,
+              signal: trackController.signal,
+            });
+          }
           for (const song of songs) {
             if (!isPreviewable(song)) continue;
             candidates.push({
@@ -998,10 +1188,16 @@ app.post('/api/playlist/download/stream', async (req, res) => {
             });
           }
         } catch (err) {
-          errors.push(`${src}: ${err.message || err}`);
+          errors.push(
+            trackController.signal.aborted
+              ? `${src}: 超时（${Math.round(PLAYLIST_TRACK_TIMEOUT_MS / 1000)} 秒未返回）`
+              : `${src}: ${err.message || err}`,
+          );
         }
       }),
     );
+    clearTimeout(trackTimer);
+    batchController.signal.removeEventListener('abort', onTrackClose);
 
     const [best, ranked] = playlist.pickBest(candidates, t);
     if (!best) {
@@ -1031,13 +1227,15 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     let saved = null;
     let lastErr = '';
     for (const cand of ranked.slice(0, 3)) {
+      if (aborted) break;
       try {
-        saved = [await downloadSongToDisk(cand.song)];
+        saved = [await downloadSongToDisk(cand.song, null, batchController.signal)];
         break;
       } catch (err) {
         lastErr = err.message || String(err);
       }
     }
+    if (aborted) break;
 
     if (saved) {
       ok += 1;
@@ -1054,6 +1252,8 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     }
   }
 
+  res.off('close', onBatchClose);
+  if (aborted) return;
   emit({
     type: 'finished',
     ok,
@@ -1067,13 +1267,50 @@ app.post('/api/playlist/download/stream', async (req, res) => {
 });
 
 app.use((err, _req, res, _next) => {
+  const status = Number(err?.status || err?.statusCode) || 500;
+  if (status >= 400 && status < 500) {
+    if (!res.headersSent) res.status(status).json({ error: '请求格式不正确' });
+    return;
+  }
   console.error('[MusicDL Web] unhandled error:', err);
   if (!res.headersSent) {
     res.status(500).json({ error: '服务器内部错误' });
   }
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`[MusicDL Web] listening on http://${HOST}:${PORT}`);
-  console.log(`[MusicDL Web] sources: ${REGISTERED_SOURCES.length}  output: ${OUTPUT_DIR}`);
-});
+const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  const external = String(process.env.MUSICDL_REMOTE || '').trim();
+  let backendChild = null;
+  if (external) {
+    setRemoteBase(external);
+    console.log(`[MusicDL Web] search backend: ${external}`);
+  } else {
+    try {
+      const started = await startLocalBackend({
+        repoRoot: __dirname,
+        outputDir: OUTPUT_DIR,
+        cacheDir: CACHE_DIR,
+        log: (msg) => console.log(msg),
+      });
+      backendChild = started.child;
+      setRemoteBase(started.base);
+    } catch (err) {
+      setRemoteBase('');
+      console.error(`[MusicDL Web] 本地搜索后端启动失败，回退到内置 6 来源：${err.message || err}`);
+    }
+  }
+  if (backendChild) {
+    const shutdown = () => {
+      try { backendChild.kill(); } catch {}
+      process.exit(0);
+    };
+    process.once('exit', () => { try { backendChild.kill(); } catch {} });
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  }
+  app.listen(PORT, HOST, () => {
+    console.log(`[MusicDL Web] listening on http://${HOST}:${PORT}`);
+    console.log(`[MusicDL Web] sources: ${isRemoteEnabled() ? 'local backend' : REGISTERED_SOURCES.length}  output: ${OUTPUT_DIR}`);
+  });
+}
