@@ -54,6 +54,15 @@ PORT = int(os.environ.get("MUSICDL_PORT", "8000"))
 # 默认 120s：实测 QQ 对 "wasted" 74.8s、网易云 82.1s、酷狗 65~86s，
 # 原来的 40s 会把它们的真实结果整片丢掉（用户在平台上明明搜得到）。
 SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "120"))
+# 网易云要逐个试很多第三方解析接口，常常 80s+ 才回结果；单独给它更长的等待时间。
+NETEASE_SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_NETEASE_SEARCH_TIMEOUT", "300"))
+
+
+def _search_timeout_for(source, base):
+    """单源搜索等待上限：网易云用 NETEASE_SEARCH_TIMEOUT，其它源沿用 base。"""
+    if source == "NeteaseMusicClient":
+        return max(base, NETEASE_SEARCH_TIMEOUT)
+    return base
 
 # ---------------------------------------------------------------------------
 # 重定向 musicdl 的日志目录（必须在导入 musicdl 之前）
@@ -117,30 +126,53 @@ def _mask_secret(value):
     return (s[:4] + "…" + s[-4:]) if len(s) > 8 else "已设置"
 
 
+OFFICIAL_SOURCES = {
+    "QQMusicClient": "qq_official",
+    "NeteaseMusicClient": "netease_official",
+    "KugouMusicClient": "kugou_official",
+}
+
+
+def _official_blank():
+    return {k: {"enabled": False, "cookie": ""} for k in OFFICIAL_SOURCES.values()}
+
+
+def _official_read(creds, key):
+    oq = creds.get(key) if isinstance(creds.get(key), dict) else {}
+    return {"enabled": bool(oq.get("enabled")), "cookie": str(oq.get("cookie") or "").strip()}
+
+
 def load_credentials():
-    """读取用户凭证。返回 {"quark", "sources", "qq_official"}。"""
+    """读取用户凭证。返回 {"quark", "sources", qq_official, netease_official, kugou_official}。"""
     try:
         with open(CREDENTIALS_FILE, "r", encoding="utf-8") as fh:
             obj = json.load(fh)
         if isinstance(obj, dict):
-            oq = obj.get("qq_official") if isinstance(obj.get("qq_official"), dict) else {}
-            return {
+            data = {
                 "quark": str(obj.get("quark") or "").strip(),
                 "sources": {k: str(v).strip()
                             for k, v in (obj.get("sources") or {}).items() if str(v).strip()},
-                "qq_official": {"enabled": bool(oq.get("enabled")),
-                                "cookie": str(oq.get("cookie") or "").strip()},
             }
+            data.update({k: _official_read(obj, k) for k in OFFICIAL_SOURCES.values()})
+            return data
     except Exception:  # noqa: BLE001
         pass
-    return {"quark": "", "sources": {}, "qq_official": {"enabled": False, "cookie": ""}}
+    return {"quark": "", "sources": {}, **_official_blank()}
+
+
+def official_active(source, creds=None):
+    """官方解析真正可用：该来源开关打开且填了 Cookie。"""
+    key = OFFICIAL_SOURCES.get(source)
+    if not key:
+        return False
+    creds = creds if creds is not None else load_credentials()
+    oq = creds.get(key) or {}
+    return bool(oq.get("enabled") and oq.get("cookie"))
 
 
 def qq_official_active(creds=None):
-    """QQ 官方解析真正可用：开关打开且填了会员 Cookie。"""
-    creds = creds if creds is not None else load_credentials()
-    oq = creds.get("qq_official") or {}
-    return bool(oq.get("enabled") and oq.get("cookie"))
+    """兼容旧调用：QQ 官方解析真正可用。"""
+    return official_active("QQMusicClient", creds)
 
 
 def save_credentials(obj):
@@ -149,7 +181,7 @@ def save_credentials(obj):
     obj = obj if isinstance(obj, dict) else {}
     old = load_credentials()
     if obj.get("clear"):
-        data = {"quark": "", "sources": {}, "qq_official": {"enabled": False, "cookie": ""}}
+        data = {"quark": "", "sources": {}, **_official_blank()}
     else:
         sources = dict(old.get("sources") or {})
         for k, v in (obj.get("sources") or {}).items():
@@ -158,16 +190,17 @@ def save_credentials(obj):
                 sources[k] = s
             else:
                 sources.pop(k, None)
-        oq_in = obj.get("qq_official") if isinstance(obj.get("qq_official"), dict) else {}
-        oq_old = old.get("qq_official") or {}
         data = {
             "quark": str(obj.get("quark") or "").strip() if "quark" in obj else old.get("quark", ""),
             "sources": sources,
-            "qq_official": {
-                "enabled": bool(oq_in["enabled"]) if "enabled" in oq_in else bool(oq_old.get("enabled")),
-                "cookie": str(oq_in.get("cookie") or "").strip() if "cookie" in oq_in else str(oq_old.get("cookie") or ""),
-            },
         }
+        for key in OFFICIAL_SOURCES.values():
+            inc = obj.get(key) if isinstance(obj.get(key), dict) else {}
+            prev = old.get(key) or {}
+            data[key] = {
+                "enabled": bool(inc["enabled"]) if "enabled" in inc else bool(prev.get("enabled")),
+                "cookie": str(inc.get("cookie") or "").strip() if "cookie" in inc else str(prev.get("cookie") or ""),
+            }
     with _CRED_LOCK:
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(CREDENTIALS_FILE, "w", encoding="utf-8") as fh:
@@ -185,14 +218,14 @@ def save_credentials(obj):
 def _source_cfg(source, creds=None, work_dir=None, qq_official=False):
     """构造单个来源的 init cfg：work_dir + 用户填写的凭证。
 
-    qq_official=True 且开关+cookie 都具备时，QQMusicClient 改用会员 Cookie：
-    musicdl 检测到 Cookie 就走官方 vkey 接口，不再回退第三方解析。
+    qq_official=True 且该来源官方开关+Cookie 都具备时，客户端改用官方 Cookie：
+    musicdl 检测到 Cookie 就走官方接口，不再回退第三方解析。
     """
     creds = creds if creds is not None else load_credentials()
     cfg = {"work_dir": work_dir or OUTPUT_DIR}
     ck = (creds.get("sources") or {}).get(source)
-    if source == "QQMusicClient" and qq_official and qq_official_active(creds):
-        ck = (creds.get("qq_official") or {}).get("cookie")
+    if qq_official and official_active(source, creds):
+        ck = (creds.get(OFFICIAL_SOURCES[source]) or {}).get("cookie")
     if ck:
         cfg["default_search_cookies"] = ck
         cfg["default_download_cookies"] = ck
@@ -274,8 +307,7 @@ def credentials_payload():
                 "value": _mask_secret(val),
                 "value_set": bool(val)}
         (quark_slots if "quark_parser_config" in unavail[n] else slots).append(item)
-    oq = creds.get("qq_official") or {}
-    return {
+    payload = {
         "quark": _mask_secret(creds.get("quark", "")),
         "quark_set": bool(creds.get("quark")),
         "quark_slots": quark_slots,
@@ -283,12 +315,15 @@ def credentials_payload():
         "unavailable_total": len(unavail),
         # 夸克凭证影响的来源数（这类来源的歌曲都存在夸克网盘）
         "quark_scope": _quark_scope(),
-        "qq_official": {
+    }
+    for key in OFFICIAL_SOURCES.values():
+        oq = creds.get(key) or {}
+        payload[key] = {
             "enabled": bool(oq.get("enabled")),
             "cookie": _mask_secret(oq.get("cookie", "")),
             "cookie_set": bool(oq.get("cookie")),
-        },
-    }
+        }
+    return payload
 
 
 def _parse_registered_sources():
@@ -1032,23 +1067,21 @@ def get_client(sources, work_dir=None, qq_official=None):
     musicdl 的来源客户端会在请求时重建 session/audio_link_tester，且
     search/download 自带线程池；共享缓存实例在并发下会互相覆盖状态，
     因此不再复用缓存，歌单任务再额外传入独立 work_dir。
-    qq_official=None 表示跟随用户设置：开启且有会员 Cookie 时优先官方解析。
+    qq_official=None 表示跟随用户设置：该来源开启官方解析且填了 Cookie 时优先官方。
     """
     creds = load_credentials()
     if qq_official is None:
-        qq_official = qq_official_active(creds)
+        qq_official = True
     cfg = {s: _source_cfg(s, creds, work_dir=work_dir, qq_official=qq_official) for s in sources}
-    kwargs = {"music_sources": list(sources), "init_music_clients_cfg": cfg}
-    if work_dir:
-        # 请求级超时，避免单首卡死请求长期占用工作线程
-        timeout = (10, max(30, min(PLAYLIST_TRACK_TIMEOUT, 180)))
-        kwargs["requests_overrides"] = {s: {"timeout": timeout} for s in sources}
-    return _musicdl.MusicClient(**kwargs)
+    # 不要往 requests_overrides 塞 timeout：musicdl 的来源解析器自己已经显式传
+    # timeout=10 再展开 request_overrides，重复关键字会抛 TypeError 并被
+    # suppress(Exception) 吞掉，导致所有候选解析失败只剩低码率链接。
+    return _musicdl.MusicClient(music_sources=list(sources), init_music_clients_cfg=cfg)
 
 
 def _search_source_with_fallback(client, source, keyword, work_dir=None):
-    """官方 QQ 解析报错或无结果时，改用默认解析再搜一次。"""
-    official = source == "QQMusicClient" and qq_official_active()
+    """官方解析报错或无结果时，改用默认解析再搜一次。"""
+    official = official_active(source)
     try:
         songs = _search_one_source(client, source, keyword) or []
     except Exception:
@@ -1062,11 +1095,11 @@ def _search_source_with_fallback(client, source, keyword, work_dir=None):
 
 
 def _download_song(song, client=None, work_dir=None):
-    """下载一首歌；官方 QQ 解析失败时回退默认解析，返回 (下载结果, 实际客户端)。"""
+    """下载一首歌；官方解析失败时回退默认解析，返回 (下载结果, 实际客户端)。"""
     source = getattr(song, "source", "") or "QQMusicClient"
     if client is None:
         client = get_client([source], work_dir=work_dir)
-    official = source == "QQMusicClient" and qq_official_active()
+    official = official_active(source)
     try:
         downloaded = client.download(song_infos=[song]) or []
     except Exception:
@@ -1201,7 +1234,7 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
                                 return src, [], "已取消"
                         else:
                             time.sleep(1.0)
-                if src == "QQMusicClient" and qq_official_active():
+                if official_active(src):
                     try:
                         client = get_client([src], work_dir=task_dir, qq_official=False)
                         songs = _search_one_source(client, src, keyword) or []
@@ -1214,7 +1247,8 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
                 return src, [], f"{src}: {type(exc).__name__}: {exc}"
         futs = {pool.submit(run_src, src): src for src in srcs}
         remaining = set(futs)
-        deadline = time.monotonic() + PLAYLIST_TRACK_TIMEOUT
+        now = time.monotonic()
+        deadlines = {f: now + _search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT) for f in futs}
 
         def collect_source(f):
             try:
@@ -1241,10 +1275,15 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
         while remaining:
             if cancel_event is not None and cancel_event.is_set():
                 break
-            left = deadline - time.monotonic()
-            if left <= 0:
+            now = time.monotonic()
+            for f in [f for f in remaining if deadlines[f] <= now]:
+                remaining.discard(f)
+                errors.append(f"{futs[f]}: 超时（{int(_search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT))} 秒）")
+                f.cancel()
+            if not remaining:
                 break
-            done, _ = _futures_wait(list(remaining), timeout=min(0.2, left),
+            left = min(deadlines[f] for f in remaining) - now
+            done, _ = _futures_wait(list(remaining), timeout=min(0.2, max(0.0, left)),
                                     return_when=FIRST_COMPLETED)
             for f in done:
                 remaining.discard(f)
@@ -1252,7 +1291,7 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
         cancelled = cancel_event is not None and cancel_event.is_set()
         for f in remaining:
             if not cancelled:
-                errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
+                errors.append(f"{futs[f]}: 超时（{int(_search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT))} 秒）")
             f.cancel()
         pool.shutdown(wait=False, cancel_futures=True)
         if cancelled:
@@ -1981,14 +2020,14 @@ class Handler(BaseHTTPRequestHandler):
             if dl_valid:
                 client = get_client(dl_valid)
                 raw = client.search(keyword=keyword) or {}   # dict[source -> list[SongInfo]]
-                if ("QQMusicClient" in dl_valid and qq_official_active()
-                        and not raw.get("QQMusicClient")):
+                for src in dl_valid:
+                    if not official_active(src) or raw.get(src):
+                        continue
                     try:
-                        fallback = get_client(["QQMusicClient"], qq_official=False)
-                        raw["QQMusicClient"] = _search_one_source(
-                            fallback, "QQMusicClient", keyword) or []
+                        fallback = get_client([src], qq_official=False)
+                        raw[src] = _search_one_source(fallback, src, keyword) or []
                     except Exception:  # noqa: BLE001
-                        raw["QQMusicClient"] = []
+                        raw[src] = []
         except Exception as exc:  # noqa: BLE001
             self._send_json(500, {"error": f"搜索异常：{type(exc).__name__}: {exc}"})
             return
@@ -2064,23 +2103,26 @@ class Handler(BaseHTTPRequestHandler):
         try:
             for s in valid:
                 emit({"type": "start", "source": s, "text": f"→ {s}"})
-            deadline = t0 + SEARCH_TIMEOUT
             pool = ThreadPoolExecutor(max_workers=min(len(valid), 10))
             try:
                 fut_src = {pool.submit(run_source, s): s for s in valid}
                 pending = set(fut_src)
+                deadlines = {f: t0 + _search_timeout_for(fut_src[f], SEARCH_TIMEOUT) for f in fut_src}
                 while pending:
                     finished = [f for f in pending if f.done()]
                     if not finished:
                         # 到点就不再等：卡住的来源记为超时，已经拿到的结果照常返回
-                        if time.time() > deadline:
-                            for fut in pending:
-                                src = fut_src[fut]
-                                err = f"超时（{int(SEARCH_TIMEOUT)} 秒未返回）"
-                                failed[src] = err
-                                emit({"type": "error_source", "source": src, "error": err,
-                                      "elapsed": round(SEARCH_TIMEOUT, 2)})
-                            pending.clear()
+                        now = time.time()
+                        expired = [f for f in pending if deadlines[f] <= now]
+                        for fut in expired:
+                            src = fut_src[fut]
+                            limit = _search_timeout_for(src, SEARCH_TIMEOUT)
+                            err = f"超时（{int(limit)} 秒未返回）"
+                            failed[src] = err
+                            emit({"type": "error_source", "source": src, "error": err,
+                                  "elapsed": round(limit, 2)})
+                            pending.discard(fut)
+                        if not pending:
                             break
                         for line in _drain_log(log_fp):
                             emit({"type": "log", "text": line})

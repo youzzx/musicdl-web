@@ -178,6 +178,11 @@ function serializeSong(song, rid) {
 // ---------------------------------------------------------------------------
 // Credentials store (file-backed in ephemeral CACHE_DIR)
 // ---------------------------------------------------------------------------
+const OFFICIAL_KEYS = ['qq_official', 'netease_official', 'kugou_official'];
+const blankOfficial = () => Object.fromEntries(
+  OFFICIAL_KEYS.map((k) => [k, { enabled: false, cookie: '' }]),
+);
+
 function loadCredentials() {
   try {
     const obj = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, 'utf8'));
@@ -187,20 +192,17 @@ function loadCredentials() {
         const s = String(v || '').trim();
         if (s) sources[k] = s;
       }
-      const oq = obj.qq_official && typeof obj.qq_official === 'object' ? obj.qq_official : {};
-      return {
-        quark: String(obj.quark || '').trim(),
-        sources,
-        qq_official: {
-          enabled: Boolean(oq.enabled),
-          cookie: String(oq.cookie || '').trim(),
-        },
-      };
+      const out = { quark: String(obj.quark || '').trim(), sources };
+      for (const key of OFFICIAL_KEYS) {
+        const oq = obj[key] && typeof obj[key] === 'object' ? obj[key] : {};
+        out[key] = { enabled: Boolean(oq.enabled), cookie: String(oq.cookie || '').trim() };
+      }
+      return out;
     }
   } catch {
     // ignore missing cache
   }
-  return { quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } };
+  return { quark: '', sources: {}, ...blankOfficial() };
 }
 
 function maskSecret(value) {
@@ -211,7 +213,7 @@ function maskSecret(value) {
 
 function saveCredentials(obj, old = loadCredentials()) {
   if (obj?.clear) {
-    const empty = { quark: '', sources: {}, qq_official: { enabled: false, cookie: '' } };
+    const empty = { quark: '', sources: {}, ...blankOfficial() };
     fs.mkdirSync(CACHE_DIR, { recursive: true });
     writeFileAtomic(CREDENTIALS_FILE, JSON.stringify(empty, null, 2), { mode: 0o600 });
     return empty;
@@ -223,15 +225,17 @@ function saveCredentials(obj, old = loadCredentials()) {
     else delete sources[k];
   }
   const has = (key) => Object.prototype.hasOwnProperty.call(obj || {}, key);
-  const oq = obj?.qq_official && typeof obj.qq_official === 'object' ? obj.qq_official : {};
   const data = {
     quark: has('quark') ? String(obj.quark || '').trim() : old.quark,
     sources,
-    qq_official: {
-      enabled: 'enabled' in oq ? Boolean(oq.enabled) : old.qq_official.enabled,
-      cookie: 'cookie' in oq ? String(oq.cookie || '').trim() : old.qq_official.cookie,
-    },
   };
+  for (const key of OFFICIAL_KEYS) {
+    const inc = obj?.[key] && typeof obj[key] === 'object' ? obj[key] : {};
+    data[key] = {
+      enabled: 'enabled' in inc ? Boolean(inc.enabled) : old[key].enabled,
+      cookie: 'cookie' in inc ? String(inc.cookie || '').trim() : old[key].cookie,
+    };
+  }
   fs.mkdirSync(CACHE_DIR, { recursive: true });
   writeFileAtomic(CREDENTIALS_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
   return data;
@@ -243,19 +247,22 @@ function availableSources() {
 
 function credentialsPayload() {
   const creds = loadCredentials();
-  return {
+  const payload = {
     quark: maskSecret(creds.quark),
     quark_set: Boolean(creds.quark),
     quark_slots: [],
     slots: [],
     unavailable_total: 0,
     quark_scope: 0,
-    qq_official: {
-      enabled: creds.qq_official.enabled,
-      cookie: maskSecret(creds.qq_official.cookie),
-      cookie_set: Boolean(creds.qq_official.cookie),
-    },
   };
+  for (const key of OFFICIAL_KEYS) {
+    payload[key] = {
+      enabled: creds[key].enabled,
+      cookie: maskSecret(creds[key].cookie),
+      cookie_set: Boolean(creds[key].cookie),
+    };
+  }
+  return payload;
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +830,7 @@ app.post('/api/search', async (req, res) => {
       const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
       try {
         const songs = await searchBySource(src, keyword, creds, {
-          qqOfficial: creds.qq_official.enabled,
+          official: true,
           signal: controller.signal,
         });
         for (const song of songs) {
@@ -897,7 +904,7 @@ app.post('/api/search/stream', async (req, res) => {
         const timeoutHandle = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
         try {
           const songs = await searchBySource(src, keyword, creds, {
-            qqOfficial: creds.qq_official.enabled,
+            official: true,
             signal: controller.signal,
           });
           const partial = songs.map((song) => serializeSong(song, cacheSong(src, song)));
@@ -1103,10 +1110,10 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     return res.end();
   }
 
-  const official = Boolean((source === 'qq' || req.body?.qq_official) && creds.qq_official.enabled && creds.qq_official.cookie);
+  const officialOn = (key) => Boolean(creds[key]?.enabled && creds[key]?.cookie);
   emit({
     type: 'log',
-    text: `歌单「${parsed.name}」共 ${tracks.length} 首；来源 ${sources.join(', ')}；QQ 官方解析：${official ? '开' : '关'}`,
+    text: `歌单「${parsed.name}」共 ${tracks.length} 首；来源 ${sources.join(', ')}；官方解析 QQ/网易云/酷狗：${officialOn('qq_official') ? '开' : '关'}/${officialOn('netease_official') ? '开' : '关'}/${officialOn('kugou_official') ? '开' : '关'}`,
   });
 
   const batchController = new AbortController();
@@ -1164,7 +1171,7 @@ app.post('/api/playlist/download/stream', async (req, res) => {
               }));
             } else {
               songs = await searchBySource(src, keyword, creds, {
-                qqOfficial: official,
+                official: true,
                 limit: 15,
                 signal: local.signal,
               });

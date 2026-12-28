@@ -1,6 +1,6 @@
-# MusicDL Web 2.3.0 — Python 后端 + Node 版 WebUI 静态页
+# MusicDL Web 2.4.0 — Python 后端 + Node 版 WebUI 静态页
 # 构建（在 musicdl-web/backend 目录下）：
-#   docker build -t musicdl-web:2.3 .
+#   docker build -t musicdl-web:2.4 .
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -10,6 +10,7 @@ ENV PYTHONUNBUFFERED=1 \
     MUSICDL_OUTPUT=/app/downloads \
     MUSICDL_CACHE=/app/.cache \
     MUSICDL_SEARCH_TIMEOUT=120 \
+    MUSICDL_NETEASE_SEARCH_TIMEOUT=300 \
     MUSICDL_PLAYLIST_TRACK_TIMEOUT=180 \
     MUSICDL_PLAYLIST_SEARCH_WORKERS=4 \
     MUSICDL_PLAYLIST_DOWNLOAD_WORKERS=3 \

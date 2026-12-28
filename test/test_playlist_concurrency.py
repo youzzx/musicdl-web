@@ -387,6 +387,45 @@ class QqOfficialTests(unittest.TestCase):
         other = server._source_cfg("KugouMusicClient", creds, qq_official=True)
         self.assertNotIn("default_search_cookies", other)
 
+    def test_netease_and_kugou_official_cookies(self):
+        creds = {"sources": {"NeteaseMusicClient": "plain-wy", "KugouMusicClient": "plain-kg"},
+                 "quark": "",
+                 "qq_official": {"enabled": False, "cookie": ""},
+                 "netease_official": {"enabled": True, "cookie": "MUSIC_U=member"},
+                 "kugou_official": {"enabled": True, "cookie": "token=member"}}
+        self.assertEqual(
+            server._source_cfg("NeteaseMusicClient", creds, qq_official=True)["default_search_cookies"],
+            "MUSIC_U=member")
+        self.assertEqual(
+            server._source_cfg("KugouMusicClient", creds, qq_official=True)["default_search_cookies"],
+            "token=member")
+        self.assertTrue(server.official_active("NeteaseMusicClient", creds))
+        self.assertTrue(server.official_active("KugouMusicClient", creds))
+        self.assertFalse(server.official_active("QQMusicClient", creds))
+        off = dict(creds, netease_official={"enabled": False, "cookie": "MUSIC_U=member"})
+        self.assertEqual(
+            server._source_cfg("NeteaseMusicClient", off, qq_official=True)["default_search_cookies"],
+            "plain-wy")
+
+    def test_netease_search_timeout_is_longer(self):
+        self.assertEqual(server._search_timeout_for("NeteaseMusicClient", 120),
+                         max(120, server.NETEASE_SEARCH_TIMEOUT))
+        self.assertEqual(server._search_timeout_for("QQMusicClient", 120), 120)
+        self.assertEqual(server._search_timeout_for("NeteaseMusicClient", 600), 600)
+
+    def test_client_does_not_inject_request_timeout(self):
+        captured = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        creds = {"sources": {}, "quark": "", "qq_official": {"enabled": False, "cookie": ""}}
+        with mock.patch.object(server, "_musicdl", types.SimpleNamespace(MusicClient=FakeClient)), \
+                mock.patch.object(server, "load_credentials", return_value=creds):
+            server.get_client(["NeteaseMusicClient"], work_dir="C:/tmp")
+        self.assertNotIn("requests_overrides", captured)
+
     def test_search_falls_back_when_official_returns_empty(self):
         class Client:
             def __init__(self, official):
@@ -401,7 +440,7 @@ class QqOfficialTests(unittest.TestCase):
         def fake_search(client, source, keyword):
             return [] if client.official else [object()]
 
-        with mock.patch.object(server, "qq_official_active", return_value=True), \
+        with mock.patch.object(server, "official_active", return_value=True), \
                 mock.patch.object(server, "get_client", side_effect=fake_get_client), \
                 mock.patch.object(server, "_search_one_source", side_effect=fake_search):
             songs = server._search_source_with_fallback(
@@ -418,7 +457,7 @@ class QqOfficialTests(unittest.TestCase):
                 return [] if self.official else song_infos
 
         song = types.SimpleNamespace(source="QQMusicClient")
-        with mock.patch.object(server, "qq_official_active", return_value=True), \
+        with mock.patch.object(server, "official_active", return_value=True), \
                 mock.patch.object(server, "get_client", return_value=Client(False)) as get_client:
             downloaded, used = server._download_song(song, client=Client(True))
         self.assertEqual(downloaded, [song])

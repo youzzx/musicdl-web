@@ -439,21 +439,25 @@
   const cookieConfirmBar = $('cookieConfirmBar');
   const cookieClearCancel = $('cookieClearCancel');
   const cookieClearConfirm = $('cookieClearConfirm');
-  const qqOfficialEnabled = $('qqOfficialEnabled');
-  const qqOfficialCookie = $('qqOfficialCookie');
-  const qqOfficialHint = $('qqOfficialHint');
+  const OFFICIAL_FIELDS = [
+    { key: 'qq_official', enabled: 'qqOfficialEnabled', cookie: 'qqOfficialCookie', hint: 'qqOfficialHint', placeholder: '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）' },
+    { key: 'netease_official', enabled: 'neteaseOfficialEnabled', cookie: 'neteaseOfficialCookie', hint: 'neteaseOfficialHint', placeholder: '粘贴网易云音乐 Cookie（music.163.com 登录后复制）' },
+    { key: 'kugou_official', enabled: 'kugouOfficialEnabled', cookie: 'kugouOfficialCookie', hint: 'kugouOfficialHint', placeholder: '粘贴酷狗音乐 Cookie（kugou.com 登录后复制）' },
+  ].map((f) => ({ ...f, enabledEl: $(f.enabled), cookieEl: $(f.cookie), hintEl: $(f.hint) }));
   let cookiesLoaded = false;
 
   function renderCookies(d) {
     quarkCookie.value = '';
     quarkCookie.placeholder = d.quark_set ? `已保存：${d.quark || '已设置'}（留空保持不变）` : '粘贴夸克网盘 Cookie';
-    const oq = d.qq_official || {};
-    qqOfficialEnabled.checked = Boolean(oq.enabled);
-    qqOfficialCookie.value = '';
-    qqOfficialCookie.placeholder = oq.cookie_set
-      ? `已保存：${oq.cookie || '已设置'}（留空保持不变）`
-      : '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）';
-    qqOfficialHint.textContent = oq.enabled && !oq.cookie_set ? '已开启，未填写 Cookie 时将回退普通解析' : '';
+    OFFICIAL_FIELDS.forEach(({ key, enabledEl, cookieEl, hintEl, placeholder }) => {
+      const oq = d[key] || {};
+      enabledEl.checked = Boolean(oq.enabled);
+      cookieEl.value = '';
+      cookieEl.placeholder = oq.cookie_set
+        ? `已保存：${oq.cookie || '已设置'}（留空保持不变）`
+        : placeholder;
+      hintEl.textContent = oq.enabled && !oq.cookie_set ? '已开启，未填写 Cookie 时将回退普通解析' : '';
+    });
     const qNames = (d.quark_slots || []).map((s) => zh(s.name));
     quarkTags.textContent = qNames.length ? `受影响来源：${qNames.join(' · ')}` : '';
     quarkHint.textContent = '';
@@ -532,11 +536,14 @@
       const v = i.value.trim();
       if (v) sources[i.dataset.src] = v;
     });
-    const payload = { qq_official: { enabled: qqOfficialEnabled.checked } };
+    const payload = {};
+    OFFICIAL_FIELDS.forEach(({ key, enabledEl, cookieEl }) => {
+      payload[key] = { enabled: enabledEl.checked };
+      const ck = cookieEl.value.trim();
+      if (ck) payload[key].cookie = ck;
+    });
     const quark = quarkCookie.value.trim();
     if (quark) payload.quark = quark;
-    const qqCookie = qqOfficialCookie.value.trim();
-    if (qqCookie) payload.qq_official.cookie = qqCookie;
     if (Object.keys(sources).length) payload.sources = sources;
     saveCookies(payload, '凭证已保存');
   });
