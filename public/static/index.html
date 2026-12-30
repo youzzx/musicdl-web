@@ -43,7 +43,10 @@
 
       <nav class="nav" role="tablist" aria-label="主导航">
         <button class="nav-btn active" type="button" role="tab" aria-selected="true" data-view="search">搜索</button>
-        <button class="nav-btn" type="button" role="tab" aria-selected="false" data-view="playlist">歌单</button>
+        <button class="nav-btn" type="button" role="tab" aria-selected="false" data-view="playlist" id="navPlaylist">
+          <span>歌单</span>
+          <span class="nav-count" id="navWatchCount" hidden></span>
+        </button>
         <button class="nav-btn" type="button" role="tab" aria-selected="false" data-view="downloads" id="navDownloads">
           <span>下载</span>
           <span class="nav-count" id="navDlCount" hidden></span>
@@ -223,10 +226,15 @@
       <div class="surface results-panel">
         <div class="results-toolbar" id="playlistHead" hidden>
           <div class="toolbar-left">
+            <label class="checkbox-label playlist-pick-all">
+              <input type="checkbox" id="playlistSelectAll" checked />
+              <span>全选</span>
+            </label>
+            <button class="btn-link" id="playlistInvert" type="button">反选</button>
             <span class="section-label" id="playlistName">歌单</span>
             <span class="muted mono-num" id="playlistCount">0 首</span>
           </div>
-          <button class="btn btn-primary btn-sm" id="playlistDownload" type="button">一键下载全部</button>
+          <button class="btn btn-primary btn-sm" id="playlistDownload" type="button">下载所选</button>
         </div>
 
         <ol class="track-list" id="playlistTracks"></ol>
@@ -238,6 +246,57 @@
           </svg>
           <p class="empty-title">暂无已解析的歌单</p>
           <p class="empty-sub">在上方输入歌单链接或导入 TXT 文件后点击「解析歌单」</p>
+        </div>
+      </div>
+
+      <!-- 歌单实时监控模块 -->
+      <div class="surface panel-card watch-panel" id="watchPanel">
+        <div class="panel-head-row">
+          <div>
+            <h2 class="section-title watch-title-row">
+              <span>歌单实时监控</span>
+              <span class="watch-live" id="watchLiveTag">空闲</span>
+            </h2>
+            <p class="section-sub">定时轮询歌单，有新歌自动按最高音质下载（支持 QQ / 网易云 / 酷狗）</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="watchCheckAll" type="button">立即检查</button>
+        </div>
+
+        <div class="watch-add-row">
+          <input type="text" class="input" id="watchUrl" spellcheck="false" placeholder="粘贴 QQ / 网易云 / 酷狗歌单链接或简写（如 qq:9828853746）" autocomplete="off" />
+          <label class="watch-opt" title="勾选后把歌单现有未入库曲目也补齐；不勾则仅追新">
+            <input type="checkbox" id="watchSyncExisting" />
+            <span>含存量</span>
+          </label>
+          <button class="btn btn-primary" id="watchAddBtn" type="button">添加监控</button>
+        </div>
+
+        <div class="watch-cfg-row">
+          <label class="watch-cfg-item" for="watchInterval">
+            <span>轮询间隔</span>
+            <select class="select" id="watchInterval">
+              <option value="60">1 分钟</option>
+              <option value="180" selected>3 分钟</option>
+              <option value="300">5 分钟</option>
+              <option value="900">15 分钟</option>
+              <option value="1800">30 分钟</option>
+            </select>
+          </label>
+          <label class="watch-opt" title="曲库仅有 MP3 等有损文件时，搜到无损自动升级覆盖">
+            <input type="checkbox" id="watchUpgrade" />
+            <span>无损覆盖有损</span>
+          </label>
+          <span class="hint watch-hint" id="watchHint"></span>
+        </div>
+
+        <div class="watch-list" id="watchList"></div>
+
+        <div class="watch-events-wrap" id="watchEventsWrap" hidden>
+          <div class="results-toolbar">
+            <span class="section-label">监控动态</span>
+            <button class="btn-link" id="watchClearEvents" type="button">清空</button>
+          </div>
+          <div class="watch-events" id="watchEvents"></div>
         </div>
       </div>
     </section>
@@ -441,9 +500,9 @@
           <div class="divider"></div>
 
           <div class="form-group">
-            <label class="field-label" for="quarkCookie">夸克网盘 Cookie（预留）</label>
-            <div class="field-sub">当前 Node 版尚未接入夸克来源，填写不会解锁来源</div>
-            <textarea class="textarea" id="quarkCookie" rows="3" spellcheck="false" placeholder="粘贴夸克网盘 Cookie"></textarea>
+            <label class="field-label" for="quarkCookie">夸克网盘 Cookie</label>
+            <div class="field-sub">填写后可解锁夸克网盘系无损来源（需包含登录字段 __puus / __pus）</div>
+            <textarea class="textarea" id="quarkCookie" rows="3" spellcheck="false" placeholder="粘贴夸克网盘 Cookie（pan.quark.cn 登录后从 Network 复制）"></textarea>
             <p class="hint" id="quarkHint"></p>
             <p class="muted" id="quarkTags"></p>
           </div>
@@ -477,8 +536,8 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">AI 接口配置（预留）</div>
-                <div class="field-sub">可保存配置并测试连接；歌词翻译尚未接入下载流程</div>
+                <div class="field-label">启用 AI 歌词翻译</div>
+                <div class="field-sub">保存时自动执行接口连通性测试，测试不通过不予保存</div>
               </div>
               <label class="switch" for="aiEnabled">
                 <input type="checkbox" id="aiEnabled" />
@@ -512,7 +571,7 @@
           <div class="form-group">
             <div class="switch-row">
               <div>
-                <div class="field-label">写入双语歌词（预留）</div>
+                <div class="field-label">写入双语歌词</div>
                 <div class="field-sub">保留原文并在下一行附加「译文」</div>
               </div>
               <label class="switch" for="aiBilingual">
@@ -526,8 +585,9 @@
           <p class="hint" id="aiStatus"></p>
 
           <div class="form-actions">
-            <button class="btn btn-primary" id="aiSave" type="button">保存配置</button>
-            <button class="btn btn-outline" id="aiTest" type="button">测试连接</button>
+            <button class="btn btn-primary" id="aiSave" type="button">测试并保存</button>
+            <button class="btn btn-outline" id="aiTest" type="button">仅测试连接</button>
+            <button class="btn btn-outline" id="aiClearKey" type="button" hidden>清空密钥</button>
           </div>
         </div>
       </div>

@@ -47,13 +47,13 @@ MUSICDL_DIR = os.path.join(REPO_ROOT, "musicdl")       # 源码树
 OUTPUT_DIR = os.environ.get("MUSICDL_OUTPUT", os.path.join(REPO_ROOT, "downloads"))
 CACHE_DIR = os.environ.get("MUSICDL_CACHE",
                            os.path.join(os.path.expanduser("~"), ".cache", "musicdl-web"))
+# musicdl 搜索/下载临时目录放在缓存里，避免搜索阶段就在下载目录里建平台子文件夹或写 .pkl
+WORK_DIR = os.path.join(CACHE_DIR, "work")
 HOST = os.environ.get("MUSICDL_HOST", "0.0.0.0")
 PORT = int(os.environ.get("MUSICDL_PORT", "8000"))
 # 搜索总时限（秒）：个别来源会卡住不返回，没有上限的话整个搜索永远结束不了。
 # 到点后把还没回来的来源标记为超时，照样把已拿到的结果返回。
-# 默认 120s：实测 QQ 对 "wasted" 74.8s、网易云 82.1s、酷狗 65~86s，
-# 原来的 40s 会把它们的真实结果整片丢掉（用户在平台上明明搜得到）。
-SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "120"))
+SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "180"))
 # 网易云要逐个试很多第三方解析接口，常常 80s+ 才回结果；单独给它更长的等待时间。
 NETEASE_SEARCH_TIMEOUT = float(os.environ.get("MUSICDL_NETEASE_SEARCH_TIMEOUT", "300"))
 
@@ -96,13 +96,18 @@ try:
 except Exception as exc:  # noqa: BLE001
     MUSICDL_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
-# 标签写入、同源刮削与 AI 翻译（与本文件同目录）
+# 标签写入、同源刮削、AI 翻译、版本感知查重与歌单实时监控（与本文件同目录）
+import dedup  # noqa: E402
 import playlist  # noqa: E402
+import playlist_watcher  # noqa: E402
 import scraper  # noqa: E402
 import tagger  # noqa: E402
 import translator  # noqa: E402
 import quality  # noqa: E402
 import soulseek_source  # noqa: E402
+
+# 歌单监控自动下载与手动下载的落盘互斥锁
+_DOWNLOAD_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -175,32 +180,220 @@ def qq_official_active(creds=None):
     return official_active("QQMusicClient", creds)
 
 
-def save_credentials(obj):
-    """合并保存凭证（缺省字段保留旧值，clear=True 清空），并让探测与客户端缓存失效。"""
-    global _UNAVAILABLE_CACHE
+_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-@!$%&'*+^`|~]+$")
+
+
+def _normalize_qq_cookie(raw_cookie):
+    """兼容浏览器复制的 QQ 音乐 Cookie（uin=o12345 补纯数字 musicid，qm_keyst 补 qqmusic_key）。"""
+    ck = str(raw_cookie or "").strip()
+    if not ck:
+        return ck
+    pairs = {}
+    for seg in ck.split(";"):
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k:
+            pairs[k] = v
+    extras = []
+    if not pairs.get("musicid"):
+        raw_uin = pairs.get("uin") or pairs.get("p_uin") or pairs.get("wxuin") or ""
+        digits = re.sub(r"^[^0-9]+", "", raw_uin)
+        if digits.isdigit():
+            extras.append(f"musicid={digits}")
+    if not pairs.get("musickey") and not pairs.get("qqmusic_key"):
+        keyst = pairs.get("qm_keyst") or ""
+        if keyst:
+            extras.append(f"qqmusic_key={keyst}")
+    return (ck.rstrip("; ") + "; " + "; ".join(extras)) if extras else ck
+
+
+def _parse_and_clean_cookie(raw_value, label="Cookie"):
+    """校验并清洗 Cookie（或 JSON 会话字典），返回 (规范化字符串, 键值 dict)。不合法抛 ValueError。"""
+    s = str(raw_value or "").strip()
+    if re.match(r"^cookie\s*:\s*", s, re.IGNORECASE):
+        s = re.sub(r"^cookie\s*:\s*", "", s, count=1, flags=re.IGNORECASE).strip()
+    if not s:
+        raise ValueError(f"{label} 不能为空")
+    if re.match(r"^https?://", s, re.IGNORECASE):
+        raise ValueError(f"{label} 格式不正确：不能填写网址，请粘贴 Cookie 键值对")
+    if "\n" in s or "\r" in s:
+        raise ValueError(f"{label} 格式不正确：请只粘贴单行 Cookie，不要包含多行请求头")
+
+    # 支持 JSON 对象格式（如 TIDAL 会话 JSON），统一转成 k=v; ... 供 musicdl 解析
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+        except Exception as exc:
+            raise ValueError(f"{label} JSON 解析失败：{exc}") from exc
+        if not isinstance(obj, dict) or not obj:
+            raise ValueError(f"{label} JSON 必须是非空键值对象")
+        pairs = {}
+        for k, v in obj.items():
+            ks = str(k or "").strip()
+            vs = "" if v is None else str(v).strip()
+            if not ks or not _COOKIE_NAME_RE.match(ks):
+                raise ValueError(f"{label} 包含非法字段名「{ks[:24]}」")
+            pairs[ks] = vs
+        if not any(bool(v) for v in pairs.values()):
+            raise ValueError(f"{label} 字段值均为空")
+        cleaned = "; ".join(f"{k}={v}" for k, v in pairs.items())
+        return cleaned, pairs
+
+    if "=" not in s:
+        raise ValueError(f"{label} 格式不正确：缺少 key=value 键值对")
+
+    pairs = {}
+    for seg in s.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if "=" not in seg:
+            raise ValueError(f"{label} 格式不正确：片段「{seg[:24]}」缺少 = 号")
+        k, v = seg.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not _COOKIE_NAME_RE.match(k):
+            raise ValueError(f"{label} 包含非法键名「{k[:24]}」")
+        pairs[k] = v
+
+    if not pairs or not any(bool(v) for v in pairs.values()):
+        raise ValueError(f"{label} 未包含任何有效键值")
+    cleaned = "; ".join(f"{k}={v}" for k, v in pairs.items())
+    return cleaned, pairs
+
+
+def _has_any_credentials(data):
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("quark") or "").strip():
+        return True
+    if any(str(v or "").strip() for v in (data.get("sources") or {}).values()):
+        return True
+    for key in OFFICIAL_SOURCES.values():
+        oq = data.get(key) or {}
+        if oq.get("enabled") or str(oq.get("cookie") or "").strip():
+            return True
+    return False
+
+
+def validate_and_build_credentials(obj):
+    """严格校验凭证配置。任何一项配置不正确均拒绝保存，返回 (candidate_data, field_errors_dict)。"""
     obj = obj if isinstance(obj, dict) else {}
     old = load_credentials()
     if obj.get("clear"):
-        data = {"quark": "", "sources": {}, **_official_blank()}
-    else:
-        sources = dict(old.get("sources") or {})
-        for k, v in (obj.get("sources") or {}).items():
-            s = str(v or "").strip()
-            if s:
-                sources[k] = s
+        return {"quark": "", "sources": {}, **_official_blank()}, {}
+
+    field_errors = {}
+    sources = dict(old.get("sources") or {})
+    incoming_sources = obj.get("sources") if isinstance(obj.get("sources"), dict) else {}
+    for src, raw_val in incoming_sources.items():
+        s = str(raw_val or "").strip()
+        if not s:
+            continue
+        if src not in SOURCES:
+            field_errors[src] = f"未知来源：{src}"
+            continue
+        try:
+            cleaned, pairs = _parse_and_clean_cookie(s, label=f"{src} Cookie")
+        except ValueError as exc:
+            field_errors[src] = str(exc)
+            continue
+        if src == "TIDALMusicClient":
+            req_tidal = ("access_token", "refresh_token", "user_id", "country_code", "client_id", "client_secret")
+            missing_tidal = [k for k in req_tidal if not pairs.get(k)]
+            if missing_tidal:
+                field_errors[src] = f"TIDAL 凭证缺少必填字段：{', '.join(missing_tidal)}"
+                continue
+        # 试构造客户端，确认凭证满足该来源的初始化断言（如 TIDAL SessionStorage）
+        if MUSICDL_AVAILABLE:
+            try:
+                test_cfg = {
+                    "work_dir": WORK_DIR,
+                    "default_search_cookies": cleaned,
+                    "default_download_cookies": cleaned,
+                    "default_parse_cookies": cleaned,
+                }
+                _musicdl.MusicClient(music_sources=[src], init_music_clients_cfg={src: test_cfg})
+            except Exception as exc:  # noqa: BLE001
+                field_errors[src] = f"{src} 凭证无效：{_short_reason(exc)}"
+                continue
+        sources[src] = cleaned
+
+    quark_val = old.get("quark", "")
+    if "quark" in obj and str(obj.get("quark") or "").strip():
+        try:
+            cleaned_q, q_pairs = _parse_and_clean_cookie(obj.get("quark"), label="夸克网盘 Cookie")
+            if not any(len(q_pairs.get(k, "")) >= 8 for k in ("__puus", "__pus")):
+                field_errors["quark"] = "夸克网盘 Cookie 缺少核心登录字段 __puus / __pus"
             else:
-                sources.pop(k, None)
-        data = {
-            "quark": str(obj.get("quark") or "").strip() if "quark" in obj else old.get("quark", ""),
-            "sources": sources,
-        }
-        for key in OFFICIAL_SOURCES.values():
-            inc = obj.get(key) if isinstance(obj.get(key), dict) else {}
-            prev = old.get(key) or {}
-            data[key] = {
-                "enabled": bool(inc["enabled"]) if "enabled" in inc else bool(prev.get("enabled")),
-                "cookie": str(inc.get("cookie") or "").strip() if "cookie" in inc else str(prev.get("cookie") or ""),
-            }
+                quark_val = cleaned_q
+        except ValueError as exc:
+            field_errors["quark"] = str(exc)
+
+    data = {"quark": quark_val, "sources": sources}
+
+    official_rules = {
+        "qq_official": ("QQ 音乐", lambda p: (
+            any(re.sub(r"\D", "", p.get(k, "")).isdigit() and len(re.sub(r"\D", "", p.get(k, ""))) >= 5
+                for k in ("musicid", "uin", "p_uin", "wxuin", "str_musicid"))
+            and any(len(p.get(k, "")) >= 8
+                    for k in ("qm_keyst", "qqmusic_key", "musickey", "psrf_qqaccess_token", "wxrefresh_token"))
+        ), "需包含登录账号 uin/musicid 与密钥 qm_keyst/qqmusic_key"),
+        "netease_official": ("网易云音乐", lambda p: len(p.get("MUSIC_U", "")) >= 16,
+                             "缺少登录字段 MUSIC_U（请确认已登录网页版）"),
+        "kugou_official": ("酷狗音乐", lambda p: (
+            len(p.get("token", "")) >= 10
+            and bool(re.sub(r"\D", "", p.get("userid") or p.get("KugooID") or ""))
+        ), "需包含登录字段 token 与 userid/KugooID"),
+    }
+
+    for key in OFFICIAL_SOURCES.values():
+        inc = obj.get(key) if isinstance(obj.get(key), dict) else {}
+        prev = old.get(key) or {}
+        enabled = bool(inc["enabled"]) if "enabled" in inc else bool(prev.get("enabled"))
+        typed_ck = str(inc.get("cookie") or "").strip() if "cookie" in inc else ""
+        eff_ck = typed_ck if typed_ck else str(prev.get("cookie") or "").strip()
+        label, checker, hint_msg = official_rules[key]
+
+        if typed_ck:
+            try:
+                cleaned_ck, pairs = _parse_and_clean_cookie(typed_ck, label=f"{label} Cookie")
+                if not checker(pairs):
+                    field_errors[key] = f"{label} Cookie 未正确配置：{hint_msg}"
+                else:
+                    eff_ck = _normalize_qq_cookie(cleaned_ck) if key == "qq_official" else cleaned_ck
+            except ValueError as exc:
+                field_errors[key] = str(exc)
+        elif enabled:
+            if not eff_ck:
+                field_errors[key] = f"开启{label}官方解析前，请先填写有效的会员 Cookie"
+            else:
+                try:
+                    _, pairs = _parse_and_clean_cookie(eff_ck, label=f"{label} Cookie")
+                    if not checker(pairs):
+                        field_errors[key] = f"已保存的 {label} Cookie 不完整：{hint_msg}"
+                except ValueError as exc:
+                    field_errors[key] = str(exc)
+
+        data[key] = {"enabled": enabled, "cookie": eff_ck}
+
+    if not field_errors and not _has_any_credentials(data) and not _has_any_credentials(old):
+        field_errors["_form"] = "未填写任何有效凭证配置，无法保存"
+
+    return data, field_errors
+
+
+def save_credentials(obj, prevalidated_data=None):
+    """保存已通过校验的凭证，并让探测与客户端缓存失效。"""
+    global _UNAVAILABLE_CACHE
+    if prevalidated_data is not None:
+        data = prevalidated_data
+    else:
+        data, errs = validate_and_build_credentials(obj)
+        if errs:
+            first_msg = next(iter(errs.values()))
+            raise ValueError(first_msg)
     with _CRED_LOCK:
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(CREDENTIALS_FILE, "w", encoding="utf-8") as fh:
@@ -222,11 +415,18 @@ def _source_cfg(source, creds=None, work_dir=None, qq_official=False):
     musicdl 检测到 Cookie 就走官方接口，不再回退第三方解析。
     """
     creds = creds if creds is not None else load_credentials()
-    cfg = {"work_dir": work_dir or OUTPUT_DIR}
+    target_work = work_dir or WORK_DIR
+    try:
+        os.makedirs(target_work, exist_ok=True)
+    except OSError:
+        pass
+    cfg = {"work_dir": target_work}
     ck = (creds.get("sources") or {}).get(source)
     if qq_official and official_active(source, creds):
         ck = (creds.get(OFFICIAL_SOURCES[source]) or {}).get("cookie")
     if ck:
+        if source == "QQMusicClient":
+            ck = _normalize_qq_cookie(ck)
         cfg["default_search_cookies"] = ck
         cfg["default_download_cookies"] = ck
         cfg["default_parse_cookies"] = ck
@@ -497,11 +697,12 @@ def _flatten_output(save_path, task_root=None):
         return save_path
     try:
         root = os.path.abspath(OUTPUT_DIR)
+        work_root = os.path.abspath(WORK_DIR)
         src = os.path.abspath(save_path)
         src_dir = os.path.dirname(src)
         task_abs = os.path.abspath(task_root) if task_root else None
         allowed = task_abs is None or (
-            task_abs.startswith(root + os.sep) and
+            (task_abs.startswith(root + os.sep) or task_abs.startswith(work_root + os.sep)) and
             (src_dir == task_abs or src_dir.startswith(task_abs + os.sep))
         )
         if not allowed or src_dir == root or not os.path.isfile(src):
@@ -534,8 +735,9 @@ def _flatten_output(save_path, task_root=None):
                 new_main = dest
 
         cur_dir = src_dir                                 # 逐级删空目录
-        stop = task_abs or root
-        while cur_dir != stop and cur_dir.startswith(root + os.sep):
+        work_root = os.path.abspath(WORK_DIR)
+        stop = task_abs or (work_root if src_dir.startswith(work_root + os.sep) else root)
+        while cur_dir != stop and (cur_dir.startswith(root + os.sep) or cur_dir.startswith(work_root + os.sep)):
             try:
                 os.rmdir(cur_dir)
             except OSError:
@@ -551,7 +753,9 @@ def _tidy_output(task_root=None):
     try:
         if task_root:
             root = os.path.abspath(task_root)
-            if not root.startswith(os.path.abspath(OUTPUT_DIR) + os.sep) or not os.path.isdir(root):
+            out_abs = os.path.abspath(OUTPUT_DIR) + os.sep
+            work_abs = os.path.abspath(WORK_DIR) + os.sep
+            if not (root.startswith(out_abs) or root.startswith(work_abs)) or not os.path.isdir(root):
                 return
         else:
             root = os.path.abspath(OUTPUT_DIR)
@@ -674,18 +878,19 @@ def _lib_signature():
 
 
 def _build_library():
-    """扫 OUTPUT_DIR 建曲库索引：每条含路径、文件名、标签里的标题/艺术家/专辑。"""
+    """扫 OUTPUT_DIR 建曲库索引：每条含路径、文件名、标签、音频规格及查重画像。"""
     sig = _lib_signature()
     if sig is None:
         return []
     items = []
     for path, size, mtime in sig:
         stem, ext = os.path.splitext(os.path.basename(path))
-        tags = {}
+        info = {}
         try:
-            tags = (tagger.read_tags(path) or {}).get("tags") or {}
+            info = tagger.read_tags(path) or {}
         except Exception:  # noqa: BLE001
-            tags = {}
+            info = {}
+        tags = info.get("tags") or {}
         title = str(tags.get("title") or "").strip()
         artist = str(tags.get("artist") or "").strip()
         album = str(tags.get("album") or "").strip()
@@ -693,6 +898,19 @@ def _build_library():
         if not title and "_" in stem:
             guess_t, _, guess_a = stem.partition("_")
             title, artist = guess_t.strip(), guess_a.strip()
+        eff_title = title or stem
+        isrc = _norm_isrc(tags.get("isrc") or "")
+        q_idx = quality.index_for(path) or {}
+        verdict = q_idx.get("verdict")
+        duration = info.get("duration") or q_idx.get("duration") or 0
+        samplerate = info.get("samplerate") or q_idx.get("sample_rate") or 0
+        bits = info.get("bits") or q_idx.get("bits") or 0
+        bitrate = info.get("bitrate") or q_idx.get("bitrate") or 0
+        profile = dedup.build_song_profile(
+            eff_title, artist, album,
+            duration=duration, ext=ext, size_bytes=size, isrc=isrc,
+            samplerate=samplerate, bits=bits, bitrate=bitrate, verdict=verdict,
+        )
         items.append({
             "path": path,
             "filename": os.path.basename(path),
@@ -700,11 +918,16 @@ def _build_library():
             "ext": ext,
             "size": size,
             "mtime": mtime,
-            "title": title or stem,
+            "title": eff_title,
             "artist": artist,
             "album": album,
-            "isrc": _norm_isrc(tags.get("isrc") or ""),
-            "verdict": (quality.index_for(path) or {}).get("verdict"),
+            "isrc": isrc,
+            "duration": round(float(duration or 0), 1),
+            "samplerate": int(samplerate or 0),
+            "bits": int(bits or 0),
+            "bitrate": int(bitrate or 0),
+            "verdict": verdict,
+            "profile": profile,
         })
     return items
 
@@ -779,33 +1002,54 @@ def _conflicts_for(song, item):
     return conf
 
 
-def check_duplicates(pairs):
-    """批量比对：pairs 是 [(结果 id, SongInfo), ...]，返回每条的重复情况。
+def _song_profile(song):
+    return dedup.build_song_profile(
+        getattr(song, "song_name", "") or getattr(song, "name", "") or "",
+        getattr(song, "singers", "") or getattr(song, "artist", "") or "",
+        getattr(song, "album", "") or "",
+        duration=getattr(song, "duration_s", None) or getattr(song, "duration", None) or 0,
+        ext=getattr(song, "ext", "") or "",
+        size_bytes=getattr(song, "file_size", "") or 0,
+        isrc=_song_isrc(song),
+    )
 
-    id 来自搜索缓存（SongInfo 自己没有 id），前端拿它把结论对回卡片。
-    """
+
+_KIND_PRIORITY = {"exact": 0, "similar": 1, "upgrade": 2}
+
+
+def check_duplicates(pairs):
+    """批量版本感知查重：不同版本/翻唱放行，音质升级标 kind='upgrade'，同版同级标 'exact'。"""
     items = library_index()
     out = []
     for rid, song in pairs:
+        want = _song_profile(song)
         hits = []
         for item in items:
-            conf = _conflicts_for(song, item)
-            if conf:
-                hits.append({
-                    "filename": item["filename"],
-                    "path": item["path"],
-                    "size": item["size"],
-                    "title": item["title"],
-                    "artist": item["artist"],
-                    "album": item["album"],
-                    "isrc": item.get("isrc") or "",
-                    "verdict": item.get("verdict"),
-                    "conflicts": conf,
-                })
+            match = dedup.compare_profiles(want, item["profile"])
+            if not match:
+                continue
+            hits.append({
+                "filename": item["filename"],
+                "path": item["path"],
+                "size": item["size"],
+                "title": item["title"],
+                "artist": item["artist"],
+                "album": item["album"],
+                "isrc": item.get("isrc") or "",
+                "duration": item.get("duration") or 0,
+                "verdict": item.get("verdict"),
+                "kind": match["kind"],
+                "conflicts": match["conflicts"],
+                "upgrade_note": match["upgrade_note"],
+                "version_label": match["version_label"],
+            })
+        hits.sort(key=lambda h: (_KIND_PRIORITY.get(h["kind"], 9), -int(h.get("size") or 0)))
+        top_kind = hits[0]["kind"] if hits else None
         out.append({
             "id": rid,
             "duplicate": bool(hits),
-            "hits": hits[:5],          # 同一首命中多个文件时只列前 5 条，够判断了
+            "kind": top_kind,
+            "hits": hits[:5],
             "hit_count": len(hits),
         })
     return out
@@ -1033,6 +1277,8 @@ def _finalize_download(song, downloaded, client=None, progress=None, task_root=N
             "debug": info.get("debug"),
         })
     _tidy_output(task_root=task_root)
+    with _LIB_LOCK:
+        _LIB_CACHE["sig"] = None
     return saved
 
 # ---------------------------------------------------------------------------
@@ -1344,7 +1590,7 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
             connected = False
             return False
         return True
-    run_root = os.path.join(os.path.abspath(OUTPUT_DIR), ".temp", "playlist", uuid.uuid4().hex)
+    run_root = os.path.join(os.path.abspath(WORK_DIR), "playlist", uuid.uuid4().hex)
 
     def label_for(idx):
         t = tracks[idx]
@@ -1646,7 +1892,7 @@ def _playlist_download_one(track_info, progress=None, task_root=None, cancel_eve
     return {"ok": False, "saved": None, "error": last_err or "下载失败"}
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MusicDLWeb/1.0"
+    server_version = "MusicDLWeb/2.5"
 
     # -- 工具 --
     def _send_json(self, status, payload):
@@ -1674,9 +1920,14 @@ class Handler(BaseHTTPRequestHandler):
             rel_path = rel_path[len("static/"):]
         if rel_path in ("", "/"):
             rel_path = "index.html"
-        # 防目录穿越
-        full = os.path.normpath(os.path.join(STATIC_DIR, rel_path))
-        if not full.startswith(os.path.normpath(STATIC_DIR)):
+        # 防目录穿越（阻断 /static/../static.orig 等同前缀目录绕过）
+        static_root = os.path.realpath(STATIC_DIR)
+        full = os.path.realpath(os.path.join(static_root, rel_path))
+        try:
+            inside = os.path.commonpath([full, static_root]) == static_root
+        except ValueError:
+            inside = False
+        if not inside:
             self._send_json(403, {"error": "forbidden"})
             return
         if not os.path.isfile(full):
@@ -1749,8 +2000,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 data = b""
             if data:
+                ext = str(getattr(song, "ext", "") or "").lstrip(".").lower()
                 self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Type", EXT_MIME.get(ext, "audio/mpeg"))
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Cache-Control", "no-store")
@@ -1825,8 +2077,15 @@ class Handler(BaseHTTPRequestHandler):
                 if rng:
                     h["Range"] = rng
                 up = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60)
+                ctype = ctype_holder["v"]
+                if not ctype:
+                    raw_ct = (up.headers.get("Content-Type") or "").split(";")[0].strip()
+                    if not raw_ct or raw_ct in ("application/octet-stream", "binary/octet-stream"):
+                        ext = str(getattr(song, "ext", "") or "").lstrip(".").lower()
+                        raw_ct = EXT_MIME.get(ext, "application/octet-stream")
+                    ctype = raw_ct
                 self.send_response(getattr(up, "status", 200))
-                self.send_header("Content-Type", ctype_holder["v"] or "application/octet-stream")
+                self.send_header("Content-Type", ctype or "application/octet-stream")
                 for name in ("Content-Length", "Content-Range"):
                     if up.headers.get(name):
                         self.send_header(name, up.headers[name])
@@ -1935,7 +2194,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/", "/index.html") or path.startswith("/static/"):
             self._serve_static(path)
         elif path == "/api/health":
+            mon = MONITOR.status_payload()
             self._send_json(200, {
+                "version": "2.5",
                 "ready": MUSICDL_AVAILABLE,
                 "sources": len(SOURCES) + len(EXTRA_SOURCES),
                 "output_dir": OUTPUT_DIR,
@@ -1943,7 +2204,14 @@ class Handler(BaseHTTPRequestHandler):
                 "quality": quality.index_summary(),
                 "soulseek": {"available": SOULSEEK.available(),
                              "reason": SOULSEEK.unavailable_reason()},
+                "monitor": {
+                    "active_count": mon["active_count"],
+                    "total_count": len(mon["playlists"]),
+                    "current_job": mon["current_job"],
+                },
             })
+        elif path == "/api/playlists":
+            self._send_json(200, MONITOR.status_payload())
         elif path == "/api/quality/status":
             self._send_json(200, quality.index_summary())
         elif path == "/api/sources":
@@ -1996,8 +2264,38 @@ class Handler(BaseHTTPRequestHandler):
             self._playlist_parse(body)
         elif path == "/api/playlist/download/stream":
             self._playlist_download_stream(body)
+        elif path == "/api/playlists":
+            self._add_monitored_playlist(body)
+        elif path == "/api/playlists/config":
+            self._send_json(200, MONITOR.update_config(body))
+        elif path == "/api/playlists/check":
+            self._send_json(200, MONITOR.trigger_check((body or {}).get("id") or None))
+        elif path == "/api/playlists/toggle":
+            self._toggle_monitored_playlist(body)
+        elif path == "/api/playlists/remove":
+            self._send_json(200, MONITOR.remove_playlist((body or {}).get("id") or ""))
+        elif path == "/api/playlists/clear-events":
+            self._send_json(200, MONITOR.clear_events())
         else:
             self._send_json(404, {"error": "not found"})
+
+    def _add_monitored_playlist(self, body):
+        url = str((body or {}).get("url") or "").strip()
+        sync_existing = bool((body or {}).get("sync_existing", False))
+        try:
+            self._send_json(200, MONITOR.add_playlist(url, sync_existing=sync_existing))
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(502, {"error": f"歌单拉取失败：{exc}"})
+
+    def _toggle_monitored_playlist(self, body):
+        sub_id = str((body or {}).get("id") or "").strip()
+        enabled = bool((body or {}).get("enabled", True))
+        try:
+            self._send_json(200, MONITOR.set_enabled(sub_id, enabled))
+        except KeyError as exc:
+            self._send_json(404, {"error": str(exc)})
 
     def _search(self, body):
         if not MUSICDL_AVAILABLE:
@@ -2089,7 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
 
         log_fp = _open_log_tail()
         t0 = time.time()
-        gathered, failed = {}, {}
+        gathered, serialized_by_src, failed = {}, {}, {}
 
         def run_source(src):
             st = time.time()
@@ -2140,6 +2438,7 @@ class Handler(BaseHTTPRequestHandler):
                             with SEARCH_CACHE_LOCK:
                                 for song in songs:
                                     partial.append(serialize_song(song, _cache_song(src, song)))
+                            serialized_by_src[src] = partial
                             emit({"type": "done_source", "source": src, "count": len(songs),
                                   "elapsed": dur, "results": partial})
                         else:
@@ -2159,11 +2458,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
 
-        results = []
-        with SEARCH_CACHE_LOCK:
-            for src, songs in gathered.items():
-                for song in songs:
-                    results.append(serialize_song(song, _cache_song(src, song)))
+        results = [item for items in serialized_by_src.values() for item in items]
 
         emit({
             "type": "finished",
@@ -2175,11 +2470,16 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _save_cookies(self, body):
-        """保存凭证并重新探测可用性（填对 Cookie 后原本不可用的来源会变为可用）。"""
+        """严格校验并保存凭证；任何字段未正确配置均直接拦截，不落盘。"""
         if not MUSICDL_AVAILABLE:
             self._send_json(503, {"error": "musicdl 依赖未安装"})
             return
-        save_credentials(body or {})
+        data, field_errors = validate_and_build_credentials(body or {})
+        if field_errors:
+            first_msg = next(iter(field_errors.values()))
+            self._send_json(400, {"error": first_msg, "field_errors": field_errors})
+            return
+        save_credentials(body or {}, prevalidated_data=data)
         unavail = discover_unavailable()          # 重新跑一遍探测
         payload = credentials_payload()
         payload["available"] = len([s for s in SOURCES if s not in unavail])
@@ -2194,33 +2494,121 @@ class Handler(BaseHTTPRequestHandler):
         safe["api_key"] = (key[:4] + "…" + key[-4:]) if len(key) > 10 else ("已设置" if key else "")
         return {"config": safe, "target_langs": translator.TARGET_LANGS}
 
-    def _save_ai(self, body):
-        """保存 AI 翻译配置。
-
-        注意：前端拿到的 api_key 是掩码，所以这里遇到掩码值（含 … 或「已设置」）
-        表示「沿用原来的密钥」，绝不能把它当成新密钥覆盖掉。
-        """
+    def _prepare_and_validate_ai(self, body):
+        """解析并校验 AI 配置字段，返回 (candidate_cfg, field_errors, is_disable_only)。"""
         old = translator.load_config(CACHE_DIR)
         incoming = dict(body or {})
-        key = str(incoming.get("api_key") or "").strip()
-        if not key or "…" in key or key == "已设置":
-            incoming["api_key"] = old.get("api_key") or ""
+        enabled = bool(incoming.get("enabled", old.get("enabled", False)))
+        base_url = str(incoming.get("base_url") if "base_url" in incoming else (old.get("base_url") or "")).strip()
+        model = str(incoming.get("model") if "model" in incoming else (old.get("model") or "")).strip()
+        target_lang = str(incoming.get("target_lang") if "target_lang" in incoming else (old.get("target_lang") or "中文")).strip()
+        embed_bilingual = bool(incoming.get("embed_bilingual", old.get("embed_bilingual", True)))
+        translate_lyrics = bool(incoming.get("translate_lyrics", old.get("translate_lyrics", True)))
+
+        raw_key = str(incoming.get("api_key") or "").strip()
+        old_key = str(old.get("api_key") or "").strip()
+        field_errors = {}
+
+        if not raw_key:
+            api_key = old_key
+        elif "…" in raw_key or raw_key == "已设置":
+            if old_key:
+                api_key = old_key
+            else:
+                api_key = ""
+                field_errors["api_key"] = "请填写完整的真实 API Key，不能填入掩码"
+        else:
+            api_key = raw_key
+
+        # 允许用户单纯「关闭已启用的 AI 翻译开关」（避免密钥过期后无法关闭开关）
+        is_disable_only = (
+            bool(old.get("enabled"))
+            and not enabled
+            and not raw_key
+            and (not base_url or base_url == str(old.get("base_url") or "").strip())
+            and (not model or model == str(old.get("model") or "").strip())
+        )
+        if is_disable_only:
+            cfg = dict(old)
+            cfg["enabled"] = False
+            cfg["embed_bilingual"] = embed_bilingual
+            if target_lang in translator.TARGET_LANGS:
+                cfg["target_lang"] = target_lang
+            return cfg, {}, True
+
+        parsed_u = urlparse(base_url) if base_url else None
+        host = (parsed_u.hostname or "") if parsed_u else ""
+        if (not base_url
+                or any(c.isspace() for c in base_url)
+                or parsed_u.scheme not in ("http", "https")
+                or not host
+                or (host != "localhost" and "." not in host and ":" not in host)):
+            field_errors["base_url"] = "API 地址未正确配置（需为完整的 http:// 或 https:// 地址）"
+
+        if not model or any(c.isspace() for c in model):
+            field_errors["model"] = "模型名称未正确配置（不能为空或包含空格）"
+
+        if "api_key" not in field_errors:
+            if not api_key or len(api_key) < 4 or any(c.isspace() for c in api_key):
+                field_errors["api_key"] = "请填写有效的 API Key"
+
+        if target_lang not in translator.TARGET_LANGS:
+            field_errors["target_lang"] = "目标语言无效，请从列表中选择"
+
+        cfg = dict(old)
+        cfg.update({
+            "enabled": enabled,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+            "target_lang": target_lang,
+            "translate_lyrics": translate_lyrics,
+            "embed_bilingual": embed_bilingual,
+        })
+        return cfg, field_errors, False
+
+    def _save_ai(self, body):
+        """保存 AI 翻译配置：字段未正确配置或接口连通性测试不通过时一律不保存。"""
+        incoming = dict(body or {})
         if incoming.get("clear_api_key"):
-            incoming["api_key"] = ""
-        translator.save_config(CACHE_DIR, incoming)
-        self._send_json(200, self._ai_payload())
+            old = translator.load_config(CACHE_DIR)
+            cleared = dict(old)
+            cleared["enabled"] = False
+            cleared["api_key"] = ""
+            translator.save_config(CACHE_DIR, cleared)
+            self._send_json(200, self._ai_payload())
+            return
+
+        cfg, field_errors, is_disable_only = self._prepare_and_validate_ai(incoming)
+        if field_errors:
+            first_msg = next(iter(field_errors.values()))
+            self._send_json(400, {"ok": False, "error": first_msg, "field_errors": field_errors})
+            return
+
+        if is_disable_only:
+            translator.save_config(CACHE_DIR, cfg)
+            self._send_json(200, {**self._ai_payload(), "ok": True, "tested": False})
+            return
+
+        ok, msg = translator.test_config(cfg)
+        if not ok:
+            self._send_json(400, {
+                "ok": False,
+                "error": f"连接测试未通过，配置未保存：{msg}",
+                "test_message": msg,
+            })
+            return
+
+        translator.save_config(CACHE_DIR, cfg)
+        self._send_json(200, {**self._ai_payload(), "ok": True, "tested": True, "test_message": msg})
 
     def _test_ai(self, body):
-        """连通性测试。允许用页面上尚未保存的值直接测。"""
-        old = translator.load_config(CACHE_DIR)
-        cfg = dict(old)
-        incoming = dict(body or {})
-        key = str(incoming.get("api_key") or "").strip()
-        if key and "…" not in key and key != "已设置":
-            cfg["api_key"] = key
-        for k in ("base_url", "model", "target_lang"):
-            if incoming.get(k):
-                cfg[k] = incoming[k]
+        """连通性测试：先做字段校验，再实测模型响应。"""
+        cfg, field_errors, _ = self._prepare_and_validate_ai({**dict(body or {}), "enabled": True})
+        if field_errors:
+            first_msg = next(iter(field_errors.values()))
+            self._send_json(400, {"ok": False, "message": first_msg, "field_errors": field_errors})
+            return
         ok, msg = translator.test_config(cfg)
         self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
 
@@ -2337,6 +2725,22 @@ class Handler(BaseHTTPRequestHandler):
         if not tracks:
             emit({"type": "fatal", "error": "歌单里没有歌曲"})
             return
+        raw_indices = body.get("indices")
+        if isinstance(raw_indices, list):
+            seen_idx = set()
+            picked = []
+            for i in raw_indices:
+                try:
+                    ii = int(i)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= ii < len(tracks) and ii not in seen_idx:
+                    seen_idx.add(ii)
+                    picked.append(tracks[ii])
+            tracks = picked
+            if not tracks:
+                emit({"type": "fatal", "error": "请至少选择一首歌曲"})
+                return
         total = len(tracks)
         emit({"type": "playlist", "name": parsed.get("name"), "source": source, "total": total, "tracks": tracks})
         sources = _playlist_sources_for(source, available_sources())
@@ -2475,7 +2879,7 @@ class Handler(BaseHTTPRequestHandler):
                     emit({"type": "progress", "pct": box.get("pct", 45),
                           "text": box.get("text", "Soulseek 下载中")})
                 else:
-                    got = _watch_size(OUTPUT_DIR, started - 1)
+                    got = _watch_size(WORK_DIR, started - 1)
                     if expected > 0:
                         pct = 18 + int(min(got / expected, 1.0) * 56)          # 18% → 74%
                         text = f"下载中 {got / 1048576:.1f} / {expected / 1048576:.1f} MB"
@@ -2551,6 +2955,122 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[web] %s - %s\n" % (self.address_string(), fmt % args))
 
 
+def _monitor_check_library(track, upgrade_quality=False):
+    """歌单监控搜索前的毫秒级曲库查重：已在库内（且无需无损升级）直接跳过。"""
+    want = dedup.build_song_profile(
+        track.get("title") or "",
+        track.get("artist") or "",
+        track.get("album") or "",
+        duration=track.get("duration_s") or 0,
+        ext="flac" if upgrade_quality else "",
+    )
+    for item in library_index():
+        match = dedup.compare_profiles(want, item["profile"])
+        if not match:
+            continue
+        if match["kind"] == "exact":
+            return True, f"已在曲库：{item['filename']}"
+        if not upgrade_quality and match["kind"] in ("upgrade", "similar"):
+            return True, f"已在曲库：{item['filename']}"
+    return False, ""
+
+
+def _monitor_download_track(track, sources, upgrade_quality=False):
+    """歌单监控发现新歌后的自动搜索 + 版本校验 + 最高音质下载（兼容 2.4 官方通道）。"""
+    if not MUSICDL_AVAILABLE:
+        return {"status": "fail", "detail": "musicdl 未安装"}
+
+    avail = available_sources()
+    valid = [s for s in (sources or []) if s in avail]
+    if not valid:
+        valid = [s for s in playlist_watcher.DEFAULT_SOURCES if s in avail] or avail[:3]
+    if not valid:
+        return {"status": "fail", "detail": "无可用音源"}
+
+    kw = dedup.build_search_keyword(track.get("title") or "", track.get("artist") or "")
+    if not kw:
+        return {"status": "fail", "detail": "曲目名为空"}
+
+    dl_valid = [s for s in valid if s not in EXTRA_SOURCES]
+    client = get_client(dl_valid) if dl_valid else None
+
+    def run_one(src):
+        try:
+            if src in EXTRA_SOURCES:
+                return SOULSEEK.search(kw) or []
+            res = _search_one_source(client, src, kw) or []
+            if not res and official_active(src):
+                fb = get_client([src], qq_official=False)
+                res = _search_one_source(fb, src, kw) or []
+            return res
+        except Exception:  # noqa: BLE001
+            return []
+
+    candidates = []
+    max_wait = max(_search_timeout_for(s, SEARCH_TIMEOUT) for s in valid)
+    deadline = time.time() + max_wait
+    pool = ThreadPoolExecutor(max_workers=min(len(valid), 6))
+    try:
+        futs = [pool.submit(run_one, s) for s in valid]
+        pending = set(futs)
+        while pending:
+            done = [f for f in pending if f.done()]
+            if not done:
+                if time.time() > deadline:
+                    break
+                time.sleep(0.2)
+                continue
+            for f in done:
+                pending.discard(f)
+                candidates.extend(f.result() or [])
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    best = dedup.pick_best_candidate(
+        candidates,
+        track.get("title") or "",
+        track.get("artist") or "",
+        track.get("album") or "",
+        target_duration_s=track.get("duration_s") or 0,
+    )
+    if best is None:
+        return {"status": "fail", "detail": "未搜到同版本音源"}
+
+    want_real = _song_profile(best)
+    for item in library_index():
+        match = dedup.compare_profiles(want_real, item["profile"])
+        if not match:
+            continue
+        if match["kind"] == "exact" or (not upgrade_quality and match["kind"] in ("upgrade", "similar")):
+            return {"status": "skipped", "detail": f"已在曲库：{item['filename']}"}
+
+    with _DOWNLOAD_LOCK:
+        dl_client = None
+        if getattr(best, "source", "") == "Soulseek":
+            downloaded = _soulseek_download(best)
+        else:
+            dl_client = get_client([best.source])
+            downloaded = dl_client.download(song_infos=[best])
+        saved = _finalize_download(best, downloaded, dl_client)
+
+    if not saved or not saved[0].get("save_path") or not os.path.isfile(saved[0]["save_path"]):
+        return {"status": "fail", "detail": "文件落盘失败"}
+
+    sp = saved[0]["save_path"]
+    mb = os.path.getsize(sp) / 1048576
+    ext = os.path.splitext(sp)[1].lstrip(".").upper() or "AUDIO"
+    src_zh = scraper.source_label(getattr(best, "source", ""))
+    return {"status": "done", "detail": f"{ext} · {mb:.1f} MB · {src_zh}", "path": sp}
+
+
+MONITOR = playlist_watcher.PlaylistMonitor(
+    CACHE_DIR,
+    get_creds_fn=load_credentials,
+    check_library_fn=_monitor_check_library,
+    download_track_fn=_monitor_download_track,
+)
+
+
 def _warmup():
     """后台预热：来源探测、夸克来源统计与首个客户端构造，避免首个请求干等。"""
     try:
@@ -2572,12 +3092,14 @@ def _warmup():
 def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(WORK_DIR, exist_ok=True)
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"[MusicDL Web] listening on http://{HOST}:{PORT}")
     print(f"[MusicDL Web] musicdl available: {MUSICDL_AVAILABLE}" +
           ("" if MUSICDL_AVAILABLE else f"  ({MUSICDL_IMPORT_ERROR})"))
     print(f"[MusicDL Web] sources: {len(SOURCES)}  output: {OUTPUT_DIR}")
     threading.Thread(target=_warmup, daemon=True).start()
+    MONITOR.start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

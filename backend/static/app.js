@@ -317,10 +317,71 @@
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   }
 
+  function isValidHttpUrl(raw) {
+    if (!raw || /\s/.test(raw)) return false;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const h = u.hostname || '';
+      return Boolean(h && (h === 'localhost' || h.includes('.') || h.includes(':')));
+    } catch {
+      return false;
+    }
+  }
+
+  function setFieldInvalid(el, invalid) {
+    if (!el) return;
+    el.classList.toggle('is-invalid', Boolean(invalid));
+  }
+
+  function bindClearInvalidOnInput(el, hintEl) {
+    if (!el || el.dataset.invalidBound) return;
+    el.dataset.invalidBound = '1';
+    el.addEventListener('input', () => {
+      el.classList.remove('is-invalid');
+      if (hintEl && hintEl.classList.contains('err')) {
+        hintEl.textContent = '';
+        hintEl.className = 'hint';
+      }
+    });
+  }
+
+  function probeImageLoad(url, timeoutMs = 12000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const probe = new Image();
+      probe.referrerPolicy = 'no-referrer';
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        probe.src = '';
+        resolve({ ok: false, reason: '加载超时' });
+      }, timeoutMs);
+      probe.onload = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+          resolve({ ok: true, width: probe.naturalWidth, height: probe.naturalHeight });
+        } else {
+          resolve({ ok: false, reason: '无效图片尺寸' });
+        }
+      };
+      probe.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, reason: '无法加载该图片' });
+      };
+      probe.src = url;
+    });
+  }
+
   function applyBackground(validate = false) {
     const url = (settings.url || '').trim();
     bgUrl.value = url;
     bgClear.hidden = !url;
+    setFieldInvalid(bgUrl, false);
     if (!url) {
       bgLayer.style.backgroundImage = 'none';
       bgHint.textContent = '';
@@ -329,22 +390,15 @@
     }
     bgLayer.style.backgroundImage = `url("${url}")`;
     if (!validate) return;
-    bgHint.textContent = '正在加载图片…';
-    bgHint.className = 'hint';
-    const probe = new Image();
-    probe.referrerPolicy = 'no-referrer';
-    probe.onload = () => {
-      bgHint.textContent = `已加载 ${probe.naturalWidth} × ${probe.naturalHeight}`;
-      bgHint.className = 'hint ok';
-    };
-    probe.onerror = () => {
-      settings.url = '';
-      saveSettings();
-      bgLayer.style.backgroundImage = 'none';
-      bgHint.textContent = '图片加载失败，已恢复默认纯色背景';
-      bgHint.className = 'hint err';
-    };
-    probe.src = url;
+    probeImageLoad(url).then((res) => {
+      if (!res.ok) {
+        settings.url = '';
+        saveSettings();
+        bgLayer.style.backgroundImage = 'none';
+        bgHint.textContent = '已保存的背景图片失效，已回退默认背景';
+        bgHint.className = 'hint err';
+      }
+    });
   }
 
   function applyFilters() {
@@ -363,30 +417,82 @@
     glassVal.textContent = `${pct}%`;
   }
 
+  bindClearInvalidOnInput(bgUrl, bgHint);
   bgUrl.addEventListener('input', () => { bgClear.hidden = !bgUrl.value.trim(); });
   bgClear.addEventListener('click', () => {
     bgUrl.value = '';
+    setFieldInvalid(bgUrl, false);
     settings.url = '';
     saveSettings();
     applyBackground(false);
     showToast('已清除背景图片');
   });
-  bgApply.addEventListener('click', () => {
+  bgApply.addEventListener('click', async () => {
     const v = bgUrl.value.trim();
-    if (v && !/^https?:\/\//i.test(v)) {
-      bgHint.textContent = '链接需以 http:// 或 https:// 开头';
+    setFieldInvalid(bgUrl, false);
+    if (!v) {
+      if (!settings.url) {
+        setFieldInvalid(bgUrl, true);
+        bgUrl.focus();
+        bgHint.textContent = '请填写有效的图片链接（http:// 或 https://），未配置不能保存';
+        bgHint.className = 'hint err';
+        showToast('请先填写背景图片链接', 'warn');
+        return;
+      }
+      settings.url = '';
+      saveSettings();
+      applyBackground(false);
+      showToast('已恢复默认背景', 'ok');
+      return;
+    }
+    if (!isValidHttpUrl(v)) {
+      setFieldInvalid(bgUrl, true);
+      bgUrl.focus();
+      bgHint.textContent = '链接格式不正确（需为完整的 http:// 或 https:// 地址），未保存';
       bgHint.className = 'hint err';
+      showToast('背景链接格式错误，未保存', 'err');
+      return;
+    }
+    bgApply.disabled = true;
+    const oldText = bgApply.textContent;
+    bgApply.textContent = '校验中…';
+    bgHint.textContent = '正在校验图片链接是否可用…';
+    bgHint.className = 'hint';
+    const res = await probeImageLoad(v, 12000);
+    bgApply.disabled = false;
+    bgApply.textContent = oldText;
+    if (!res.ok) {
+      setFieldInvalid(bgUrl, true);
+      bgUrl.focus();
+      bgHint.textContent = `图片校验未通过（${res.reason}），配置未保存`;
+      bgHint.className = 'hint err';
+      showToast('图片无法加载，未保存', 'err');
       return;
     }
     settings.url = v;
     saveSettings();
-    applyBackground(Boolean(v));
-    showToast(v ? '背景已应用' : '已恢复默认背景', 'ok');
+    bgLayer.style.backgroundImage = `url("${v}")`;
+    bgClear.hidden = false;
+    bgHint.textContent = `校验通过并已保存（${res.width} × ${res.height}）`;
+    bgHint.className = 'hint ok';
+    showToast('背景已校验并保存', 'ok');
   });
   bgUrl.addEventListener('keydown', (e) => { if (e.key === 'Enter') bgApply.click(); });
-  blurRange.addEventListener('input', () => { settings.blur = Number(blurRange.value); applyFilters(); saveSettings(); });
-  brightRange.addEventListener('input', () => { settings.brightness = Number(brightRange.value); applyFilters(); saveSettings(); });
-  glassRange.addEventListener('input', () => { settings.opacity = Number(glassRange.value) / 100; applyOpacity(); saveSettings(); });
+  blurRange.addEventListener('input', () => {
+    const n = Number(blurRange.value);
+    if (!Number.isFinite(n) || n < 0 || n > 40) { showToast('模糊度数值无效，未保存', 'err'); applyFilters(); return; }
+    settings.blur = n; applyFilters(); saveSettings();
+  });
+  brightRange.addEventListener('input', () => {
+    const n = Number(brightRange.value);
+    if (!Number.isFinite(n) || n < 20 || n > 100) { showToast('亮度数值无效，未保存', 'err'); applyFilters(); return; }
+    settings.brightness = n; applyFilters(); saveSettings();
+  });
+  glassRange.addEventListener('input', () => {
+    const n = Number(glassRange.value);
+    if (!Number.isFinite(n) || n < 40 || n > 100) { showToast('不透明度数值无效，未保存', 'err'); applyOpacity(); return; }
+    settings.opacity = n / 100; applyOpacity(); saveSettings();
+  });
   bgReset.addEventListener('click', () => {
     settings.theme = 'paper';
     settings.themeVersion = 6;
@@ -440,27 +546,124 @@
   const cookieClearCancel = $('cookieClearCancel');
   const cookieClearConfirm = $('cookieClearConfirm');
   const OFFICIAL_FIELDS = [
-    { key: 'qq_official', enabled: 'qqOfficialEnabled', cookie: 'qqOfficialCookie', hint: 'qqOfficialHint', placeholder: '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）' },
-    { key: 'netease_official', enabled: 'neteaseOfficialEnabled', cookie: 'neteaseOfficialCookie', hint: 'neteaseOfficialHint', placeholder: '粘贴网易云音乐 Cookie（music.163.com 登录后复制）' },
-    { key: 'kugou_official', enabled: 'kugouOfficialEnabled', cookie: 'kugouOfficialCookie', hint: 'kugouOfficialHint', placeholder: '粘贴酷狗音乐 Cookie（kugou.com 登录后复制）' },
+    { key: 'qq_official', label: 'QQ 音乐', enabled: 'qqOfficialEnabled', cookie: 'qqOfficialCookie', hint: 'qqOfficialHint', placeholder: '粘贴 QQ 音乐会员 Cookie（y.qq.com 登录后复制）' },
+    { key: 'netease_official', label: '网易云音乐', enabled: 'neteaseOfficialEnabled', cookie: 'neteaseOfficialCookie', hint: 'neteaseOfficialHint', placeholder: '粘贴网易云音乐 Cookie（music.163.com 登录后复制）' },
+    { key: 'kugou_official', label: '酷狗音乐', enabled: 'kugouOfficialEnabled', cookie: 'kugouOfficialCookie', hint: 'kugouOfficialHint', placeholder: '粘贴酷狗音乐 Cookie（kugou.com 登录后复制）' },
   ].map((f) => ({ ...f, enabledEl: $(f.enabled), cookieEl: $(f.cookie), hintEl: $(f.hint) }));
   let cookiesLoaded = false;
+  let lastCookiesState = null;
+
+  OFFICIAL_FIELDS.forEach(({ cookieEl, hintEl, enabledEl }) => {
+    bindClearInvalidOnInput(cookieEl, hintEl);
+    enabledEl.addEventListener('change', () => {
+      setFieldInvalid(cookieEl, false);
+      if (hintEl.classList.contains('err')) { hintEl.textContent = ''; hintEl.className = 'hint'; }
+    });
+  });
+  bindClearInvalidOnInput(quarkCookie, quarkHint);
+
+  const COOKIE_KEY_RE = /^[A-Za-z0-9_.\-@!$%&'*+^`|~]+$/;
+  function parseCookiePairsClient(raw, label) {
+    let s = String(raw || '').trim();
+    if (/^cookie\s*:/i.test(s)) s = s.replace(/^cookie\s*:\s*/i, '').trim();
+    if (!s) return { ok: false, error: `${label} 不能为空` };
+    if (/^https?:\/\//i.test(s)) return { ok: false, error: `${label} 格式错误：不能填写网址` };
+    if (/[\r\n]/.test(s)) return { ok: false, error: `${label} 格式错误：请只粘贴单行 Cookie，不要包含多行请求头` };
+    if (s.startsWith('{') && s.endsWith('}')) {
+      try {
+        const obj = JSON.parse(s);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { ok: false, error: `${label} JSON 必须是键值对象` };
+        const pairs = {};
+        for (const [k, v] of Object.entries(obj)) {
+          const ks = String(k || '').trim();
+          if (!ks || !COOKIE_KEY_RE.test(ks)) return { ok: false, error: `${label} 含非法字段名「${ks.slice(0, 20)}」` };
+          pairs[ks] = v == null ? '' : String(v).trim();
+        }
+        if (!Object.values(pairs).some(Boolean)) return { ok: false, error: `${label} 字段值均为空` };
+        return { ok: true, pairs };
+      } catch {
+        return { ok: false, error: `${label} JSON 解析失败` };
+      }
+    }
+    if (!s.includes('=')) return { ok: false, error: `${label} 格式错误：缺少 key=value 键值对` };
+    const pairs = {};
+    for (const part of s.split(';')) {
+      const seg = part.trim();
+      if (!seg) continue;
+      const eq = seg.indexOf('=');
+      if (eq <= 0) return { ok: false, error: `${label} 片段「${seg.slice(0, 20)}」缺少 = 号` };
+      const k = seg.slice(0, eq).trim();
+      const v = seg.slice(eq + 1).trim();
+      if (!COOKIE_KEY_RE.test(k)) return { ok: false, error: `${label} 含非法键名「${k.slice(0, 20)}」` };
+      pairs[k] = v;
+    }
+    if (!Object.values(pairs).some(Boolean)) return { ok: false, error: `${label} 未包含有效键值` };
+    return { ok: true, pairs };
+  }
+
+  function clearCookieFieldErrors() {
+    OFFICIAL_FIELDS.forEach(({ cookieEl, hintEl }) => {
+      setFieldInvalid(cookieEl, false);
+      hintEl.textContent = '';
+      hintEl.className = 'hint';
+    });
+    setFieldInvalid(quarkCookie, false);
+    quarkHint.textContent = '';
+    quarkHint.className = 'hint';
+    cookieSlots.querySelectorAll('.cookie-slot').forEach((slot) => {
+      setFieldInvalid(slot.querySelector('input'), false);
+      const h = slot.querySelector('.slot-err');
+      if (h) { h.textContent = ''; h.hidden = true; }
+    });
+    cookieHint.textContent = '';
+    cookieHint.className = 'hint';
+  }
+
+  function applyCookieFieldErrors(fieldErrors) {
+    let firstEl = null;
+    const focusFirst = (el) => { if (!firstEl && el) firstEl = el; };
+    for (const [field, msg] of Object.entries(fieldErrors || {})) {
+      const off = OFFICIAL_FIELDS.find((f) => f.key === field);
+      if (off) {
+        setFieldInvalid(off.cookieEl, true);
+        off.hintEl.textContent = msg;
+        off.hintEl.className = 'hint err';
+        focusFirst(off.cookieEl);
+        continue;
+      }
+      if (field === 'quark') {
+        setFieldInvalid(quarkCookie, true);
+        quarkHint.textContent = msg;
+        quarkHint.className = 'hint err';
+        focusFirst(quarkCookie);
+        continue;
+      }
+      const slotInput = cookieSlots.querySelector(`input[data-src="${CSS.escape(field)}"]`);
+      if (slotInput) {
+        setFieldInvalid(slotInput, true);
+        const h = slotInput.closest('.cookie-slot')?.querySelector('.slot-err');
+        if (h) { h.textContent = msg; h.hidden = false; }
+        focusFirst(slotInput);
+      }
+    }
+    if (firstEl) firstEl.focus();
+  }
 
   function renderCookies(d) {
+    lastCookiesState = d || {};
+    clearCookieFieldErrors();
     quarkCookie.value = '';
-    quarkCookie.placeholder = d.quark_set ? `已保存：${d.quark || '已设置'}（留空保持不变）` : '粘贴夸克网盘 Cookie';
-    OFFICIAL_FIELDS.forEach(({ key, enabledEl, cookieEl, hintEl, placeholder }) => {
+    quarkCookie.placeholder = d.quark_set ? `已保存：${d.quark || '已设置'}（留空保持不变）` : '粘贴夸克网盘 Cookie（pan.quark.cn 登录后从 Network 复制）';
+    OFFICIAL_FIELDS.forEach(({ key, enabledEl, cookieEl, placeholder }) => {
       const oq = d[key] || {};
       enabledEl.checked = Boolean(oq.enabled);
       cookieEl.value = '';
       cookieEl.placeholder = oq.cookie_set
         ? `已保存：${oq.cookie || '已设置'}（留空保持不变）`
         : placeholder;
-      hintEl.textContent = oq.enabled && !oq.cookie_set ? '已开启，未填写 Cookie 时将回退普通解析' : '';
     });
     const qNames = (d.quark_slots || []).map((s) => zh(s.name));
     quarkTags.textContent = qNames.length ? `受影响来源：${qNames.join(' · ')}` : '';
-    quarkHint.textContent = '';
 
     const slots = d.slots || [];
     cookieSlots.innerHTML = '';
@@ -483,10 +686,17 @@
       input.placeholder = s.value_set
         ? `已保存：${s.value || '已设置'}（留空保持不变）`
         : '粘贴 Cookie';
-      wrap.append(label, input);
+      const errP = document.createElement('p');
+      errP.className = 'hint err slot-err';
+      errP.hidden = true;
+      input.addEventListener('input', () => {
+        setFieldInvalid(input, false);
+        errP.textContent = '';
+        errP.hidden = true;
+      });
+      wrap.append(label, input, errP);
       cookieSlots.appendChild(wrap);
     });
-    cookieHint.textContent = '';
   }
 
   async function loadCookies(force = false) {
@@ -505,7 +715,7 @@
   async function saveCookies(payload, msg) {
     cookieSave.disabled = true;
     const oldText = cookieSave.textContent;
-    cookieSave.textContent = '保存中…';
+    cookieSave.textContent = '校验并保存中…';
     try {
       const resp = await fetch('/api/cookies', {
         method: 'POST',
@@ -513,7 +723,10 @@
         body: JSON.stringify(payload),
       });
       const d = await resp.json();
-      if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+      if (!resp.ok) {
+        if (d && d.field_errors) applyCookieFieldErrors(d.field_errors);
+        throw new Error((d && d.error) || `HTTP ${resp.status}`);
+      }
       renderCookies(d);
       cookiesLoaded = true;
       cookieHint.textContent = `${msg}：可用来源 ${d.available} 个，仍需凭证 ${d.unavailable} 个`;
@@ -521,9 +734,9 @@
       showToast(msg, 'ok');
       await loadSources(true);
     } catch (err) {
-      cookieHint.textContent = `保存失败：${err.message}`;
+      cookieHint.textContent = `未保存：${err.message}`;
       cookieHint.className = 'hint err';
-      showToast(`保存失败：${err.message}`, 'err');
+      showToast(`未保存：${err.message}`, 'err');
     } finally {
       cookieSave.disabled = false;
       cookieSave.textContent = oldText;
@@ -531,21 +744,93 @@
   }
 
   cookieSave.addEventListener('click', () => {
+    clearCookieFieldErrors();
+    const prev = lastCookiesState || {};
+    const fieldErrors = {};
+    let hasAnyChangeOrValue = false;
+
+    const checkOfficial = (key, label, enabled, typed, savedSet) => {
+      if (enabled !== Boolean(prev[key]?.enabled)) hasAnyChangeOrValue = true;
+      if (!typed) {
+        if (enabled && !savedSet) {
+          fieldErrors[key] = `开启${label}官方解析前，请先填写有效的会员 Cookie`;
+        }
+        return;
+      }
+      hasAnyChangeOrValue = true;
+      const parsed = parseCookiePairsClient(typed, `${label} Cookie`);
+      if (!parsed.ok) { fieldErrors[key] = parsed.error; return; }
+      const p = parsed.pairs;
+      if (key === 'qq_official') {
+        const hasUid = ['musicid', 'uin', 'p_uin', 'wxuin', 'str_musicid'].some((k) => (p[k] || '').replace(/\D/g, '').length >= 5);
+        const hasKey = ['qm_keyst', 'qqmusic_key', 'musickey', 'psrf_qqaccess_token', 'wxrefresh_token'].some((k) => (p[k] || '').length >= 8);
+        if (!hasUid || !hasKey) fieldErrors[key] = 'QQ 音乐 Cookie 缺少登录字段（需含 uin/musicid 与 qm_keyst/qqmusic_key）';
+      } else if (key === 'netease_official') {
+        if ((p.MUSIC_U || '').length < 16) fieldErrors[key] = '网易云音乐 Cookie 缺少登录字段 MUSIC_U';
+      } else if (key === 'kugou_official') {
+        const hasUid = Boolean(((p.userid || p.KugooID || '')).replace(/\D/g, ''));
+        if ((p.token || '').length < 10 || !hasUid) fieldErrors[key] = '酷狗音乐 Cookie 缺少登录字段 token 与 userid/KugooID';
+      }
+    };
+
+    const payload = {};
+    OFFICIAL_FIELDS.forEach(({ key, label, enabledEl, cookieEl }) => {
+      const ck = cookieEl.value.trim();
+      checkOfficial(key, label, enabledEl.checked, ck, Boolean(prev[key]?.cookie_set));
+      payload[key] = { enabled: enabledEl.checked };
+      if (ck) payload[key].cookie = ck;
+    });
+
+    const quark = quarkCookie.value.trim();
+    if (quark) {
+      hasAnyChangeOrValue = true;
+      const parsed = parseCookiePairsClient(quark, '夸克网盘 Cookie');
+      if (!parsed.ok) {
+        fieldErrors.quark = parsed.error;
+      } else if ((parsed.pairs.__puus || '').length < 8 && (parsed.pairs.__pus || '').length < 8) {
+        fieldErrors.quark = '夸克网盘 Cookie 缺少核心登录字段 __puus / __pus';
+      } else {
+        payload.quark = quark;
+      }
+    }
+
     const sources = {};
     cookieSlots.querySelectorAll('input[data-src]').forEach((i) => {
       const v = i.value.trim();
-      if (v) sources[i.dataset.src] = v;
+      if (!v) return;
+      hasAnyChangeOrValue = true;
+      const src = i.dataset.src;
+      const parsed = parseCookiePairsClient(v, `${zh(src)} Cookie`);
+      if (!parsed.ok) {
+        fieldErrors[src] = parsed.error;
+      } else if (src === 'TIDALMusicClient') {
+        const reqTidal = ['access_token', 'refresh_token', 'user_id', 'country_code', 'client_id', 'client_secret'];
+        const miss = reqTidal.filter((k) => !parsed.pairs[k]);
+        if (miss.length) fieldErrors[src] = `TIDAL 凭证缺少必填字段：${miss.join(', ')}`;
+        else sources[src] = v;
+      } else {
+        sources[src] = v;
+      }
     });
-    const payload = {};
-    OFFICIAL_FIELDS.forEach(({ key, enabledEl, cookieEl }) => {
-      payload[key] = { enabled: enabledEl.checked };
-      const ck = cookieEl.value.trim();
-      if (ck) payload[key].cookie = ck;
-    });
-    const quark = quarkCookie.value.trim();
-    if (quark) payload.quark = quark;
     if (Object.keys(sources).length) payload.sources = sources;
-    saveCookies(payload, '凭证已保存');
+
+    if (Object.keys(fieldErrors).length) {
+      applyCookieFieldErrors(fieldErrors);
+      const firstErr = Object.values(fieldErrors)[0];
+      cookieHint.textContent = `未保存：${firstErr}`;
+      cookieHint.className = 'hint err';
+      showToast(`配置不正确，未保存`, 'err');
+      return;
+    }
+
+    if (!hasAnyChangeOrValue) {
+      cookieHint.textContent = '未填写或修改任何凭证配置，无需保存';
+      cookieHint.className = 'hint err';
+      showToast('请先填写凭证后再保存', 'warn');
+      return;
+    }
+
+    saveCookies(payload, '凭证校验通过并已保存');
   });
 
   cookieClear.addEventListener('click', () => { cookieConfirmBar.hidden = false; });
@@ -566,15 +851,41 @@
   const aiStatus = $('aiStatus');
   const aiSave = $('aiSave');
   const aiTest = $('aiTest');
+  const aiClearKey = $('aiClearKey');
   let aiLoaded = false;
+  let lastAiConfig = null;
+
+  [aiBaseUrl, aiModel, aiKey].forEach((el) => bindClearInvalidOnInput(el, aiHint));
+
+  function clearAiFieldErrors() {
+    [aiBaseUrl, aiModel, aiKey, aiTarget].forEach((el) => setFieldInvalid(el, false));
+    aiHint.textContent = '';
+    aiHint.className = 'hint';
+  }
+
+  function applyAiFieldErrors(fieldErrors) {
+    const map = { base_url: aiBaseUrl, model: aiModel, api_key: aiKey, target_lang: aiTarget };
+    let first = null;
+    for (const key of Object.keys(fieldErrors || {})) {
+      const el = map[key];
+      if (el) {
+        setFieldInvalid(el, true);
+        if (!first) first = el;
+      }
+    }
+    if (first) first.focus();
+  }
 
   function renderAiConfig(d) {
     const c = d.config || {};
+    lastAiConfig = c;
+    clearAiFieldErrors();
     aiEnabled.checked = Boolean(c.enabled);
     aiBaseUrl.value = c.base_url || '';
     aiModel.value = c.model || '';
     aiKey.value = '';
     aiKey.placeholder = c.api_key_set ? `已保存：${c.api_key}（留空保持不变）` : 'sk-…';
+    if (aiClearKey) aiClearKey.hidden = !c.api_key_set;
     aiBilingual.checked = c.embed_bilingual !== false;
     const langs = d.target_langs || [];
     if (!aiTarget.options.length) {
@@ -617,10 +928,66 @@
     return body;
   }
 
+  function validateAiFormClient(forTestOnly = false) {
+    clearAiFieldErrors();
+    const prev = lastAiConfig || {};
+    const baseUrl = aiBaseUrl.value.trim();
+    const model = aiModel.value.trim();
+    const rawKey = aiKey.value.trim();
+    const enabled = aiEnabled.checked;
+
+    const isDisableOnly = !forTestOnly
+      && Boolean(prev.enabled)
+      && !enabled
+      && !rawKey
+      && baseUrl === String(prev.base_url || '').trim()
+      && model === String(prev.model || '').trim();
+    if (isDisableOnly) return { ok: true, isDisableOnly: true };
+
+    const errs = {};
+    if (!isValidHttpUrl(baseUrl)) {
+      errs.base_url = 'API 地址未正确配置（需为完整的 http:// 或 https:// 地址）';
+    }
+    if (!model || /\s/.test(model)) {
+      errs.model = '请填写有效的模型名称（不含空格）';
+    }
+    if (rawKey) {
+      if (rawKey.includes('…') || rawKey === '已设置') {
+        errs.api_key = '请填写完整的真实 API Key，不能填入掩码';
+      } else if (rawKey.length < 4 || /\s/.test(rawKey)) {
+        errs.api_key = 'API Key 格式不正确';
+      }
+    } else if (!prev.api_key_set) {
+      errs.api_key = '请填写 API Key';
+    }
+    if (!aiTarget.value) {
+      errs.target_lang = '请选择目标语言';
+    }
+
+    if (Object.keys(errs).length) {
+      applyAiFieldErrors(errs);
+      const firstMsg = Object.values(errs)[0];
+      aiHint.textContent = `未保存：${firstMsg}`;
+      aiHint.className = 'hint err';
+      return { ok: false, error: firstMsg };
+    }
+    return { ok: true, isDisableOnly: false };
+  }
+
   aiSave.addEventListener('click', async () => {
+    const check = validateAiFormClient(false);
+    if (!check.ok) {
+      showToast(check.error, 'err');
+      return;
+    }
     aiSave.disabled = true;
+    aiTest.disabled = true;
     const oldText = aiSave.textContent;
-    aiSave.textContent = '保存中…';
+    aiSave.textContent = check.isDisableOnly ? '保存中…' : '测试并保存中…';
+    aiStatus.textContent = check.isDisableOnly
+      ? '正在保存…'
+      : '正在测试 AI 接口连通性，测试通过后自动保存…';
+    aiStatus.className = 'hint';
     try {
       const resp = await fetch('/api/ai', {
         method: 'POST',
@@ -628,23 +995,38 @@
         body: JSON.stringify(collectAiConfig()),
       });
       const d = await resp.json();
-      if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+      if (!resp.ok) {
+        if (d && d.field_errors) applyAiFieldErrors(d.field_errors);
+        throw new Error((d && (d.error || d.message)) || `HTTP ${resp.status}`);
+      }
       aiLoaded = false;
       renderAiConfig(d);
-      aiStatus.textContent = aiEnabled.checked ? `已启用，目标语言：${aiTarget.value}` : '配置已保存（未启用）';
+      if (d.tested) {
+        aiStatus.textContent = `测试通过并已保存（模型返回：${d.test_message || '可用'}）`;
+      } else {
+        aiStatus.textContent = aiEnabled.checked ? `已启用，目标语言：${aiTarget.value}` : '已关闭 AI 翻译并保存';
+      }
       aiStatus.className = 'hint ok';
-      showToast('AI 配置已保存', 'ok');
+      showToast(d.tested ? '测试通过，AI 配置已保存' : 'AI 配置已保存', 'ok');
     } catch (err) {
-      aiHint.textContent = `保存失败：${err.message}`;
-      aiHint.className = 'hint err';
+      aiStatus.textContent = err.message;
+      aiStatus.className = 'hint err';
+      showToast('AI 测试未通过，未保存', 'err');
     } finally {
       aiSave.disabled = false;
+      aiTest.disabled = false;
       aiSave.textContent = oldText;
     }
   });
 
   aiTest.addEventListener('click', async () => {
+    const check = validateAiFormClient(true);
+    if (!check.ok) {
+      showToast(check.error, 'err');
+      return;
+    }
     aiTest.disabled = true;
+    aiSave.disabled = true;
     const oldText = aiTest.textContent;
     aiTest.textContent = '测试中…';
     aiStatus.textContent = '正在请求接口…';
@@ -657,10 +1039,11 @@
       });
       const d = await resp.json();
       if (d.ok) {
-        aiStatus.textContent = `连接正常：${d.message}`;
+        aiStatus.textContent = `连接测试通过（模型返回：${d.message}），点击「测试并保存」即可落盘`;
         aiStatus.className = 'hint ok';
         showToast('AI 连接测试通过', 'ok');
       } else {
+        if (d && d.field_errors) applyAiFieldErrors(d.field_errors);
         aiStatus.textContent = `连接失败：${d.message}`;
         aiStatus.className = 'hint err';
         showToast('AI 连接测试失败', 'err');
@@ -670,9 +1053,35 @@
       aiStatus.className = 'hint err';
     } finally {
       aiTest.disabled = false;
+      aiSave.disabled = false;
       aiTest.textContent = oldText;
     }
   });
+
+  if (aiClearKey) {
+    aiClearKey.addEventListener('click', async () => {
+      aiClearKey.disabled = true;
+      try {
+        const resp = await fetch('/api/ai', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clear_api_key: true }),
+        });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.error || `HTTP ${resp.status}`);
+        aiLoaded = false;
+        renderAiConfig(d);
+        aiStatus.textContent = '已清空 API Key 并关闭 AI 翻译';
+        aiStatus.className = 'hint ok';
+        showToast('已清空 AI 密钥', 'ok');
+      } catch (err) {
+        aiHint.textContent = `清空失败：${err.message}`;
+        aiHint.className = 'hint err';
+      } finally {
+        aiClearKey.disabled = false;
+      }
+    });
+  }
 
   /* ---------- Sources Picker ---------- */
   const sourcePicker = $('sourcePicker');
@@ -1445,15 +1854,25 @@
 
   function openDupModal(rows) {
     dupState.rows = rows;
-    dupHint.textContent = `共 ${rows.length} 首与曲库已有文件重复，默认跳过；如需重新下载请勾选对应条目。`;
-    dupList.innerHTML = rows.map((r, i) => `
-      <div class="dup-row" data-i="${i}">
+    const upgN = rows.filter((r) => r.kind === 'upgrade').length;
+    const skipN = rows.length - upgN;
+    dupHint.textContent = upgN
+      ? (skipN ? `${skipN} 首同版默认跳过，${upgN} 首可升级音质默认继续。` : `${upgN} 首检测到更高音质，默认继续下载。`)
+      : `共 ${rows.length} 首同版已存在，默认跳过；如需重新下载请勾选对应条目。`;
+    const fmtMb = (b) => (b > 0 ? ` (${(b / 1048576).toFixed(1)} MB)` : '');
+    dupList.innerHTML = rows.map((r, i) => {
+      const isUpg = r.kind === 'upgrade';
+      const tagText = isUpg ? '音质升级' : (r.kind === 'similar' ? '疑似同版' : '同版重复');
+      const hit0 = r.hits[0] || {};
+      return `
+      <div class="dup-row${isUpg ? ' is-upgrade' : ''}" data-i="${i}">
         <div class="dup-row-main">
-          <div class="dup-row-title">${escapeHtml(r.song.song_name || '')}<span class="dup-row-artist">${escapeHtml(r.song.singers || '')}</span></div>
-          <div class="dup-row-meta">已有：${escapeHtml(r.hits[0].filename)} · 命中：${escapeHtml((r.hits[0].conflicts || []).join(' / '))}</div>
+          <div class="dup-row-title">${escapeHtml(r.song.song_name || '')}<span class="dup-row-artist">${escapeHtml(r.song.singers || '')}</span><span class="dup-kind-tag ${escapeHtml(r.kind || 'exact')}">${tagText}</span></div>
+          <div class="dup-row-meta">已有：${escapeHtml((hit0.filename || '') + fmtMb(hit0.size))} · ${escapeHtml((hit0.conflicts || []).join(' / '))}</div>
         </div>
-        <label class="dup-switch"><input type="checkbox" class="dup-keep" /><span>继续</span></label>
-      </div>`).join('');
+        <label class="dup-switch"><input type="checkbox" class="dup-keep"${isUpg ? ' checked' : ''} /><span>继续</span></label>
+      </div>`;
+    }).join('');
     dupList.querySelectorAll('.dup-row').forEach((row) => {
       const box = row.querySelector('.dup-keep');
       row.addEventListener('click', (e) => {
@@ -1502,7 +1921,10 @@
       const map = new Map((data.items || []).map((x) => [x.id, x]));
       const dups = songs
         .filter((s) => map.get(s.id)?.duplicate)
-        .map((s) => ({ song: s, hits: map.get(s.id).hits }));
+        .map((s) => {
+          const item = map.get(s.id);
+          return { song: s, kind: item.kind || (item.hits && item.hits[0] && item.hits[0].kind) || 'exact', hits: item.hits };
+        });
       if (!dups.length) return { proceed: songs, skipped: 0 };
       if (dupState.resolve) closeDupModal('cancel');
       const choice = await new Promise((resolve) => {
@@ -1639,8 +2061,62 @@
   const playlistDownload = $('playlistDownload');
   const playlistTracks = $('playlistTracks');
   const playlistEmpty = $('playlistEmpty');
+  const playlistSelectAll = $('playlistSelectAll');
+  const playlistInvert = $('playlistInvert');
   let playlistParsed = null;
   let playlistRunning = false;
+  const playlistSelected = new Set();
+
+  function updatePlaylistSelection() {
+    const total = playlistParsed ? (playlistParsed.tracks || []).length : 0;
+    const picked = playlistSelected.size;
+    if (playlistSelectAll) {
+      playlistSelectAll.checked = total > 0 && picked === total;
+      playlistSelectAll.indeterminate = picked > 0 && picked < total;
+      playlistSelectAll.disabled = playlistRunning || total === 0;
+    }
+    if (playlistInvert) playlistInvert.disabled = playlistRunning || total === 0;
+    playlistCount.textContent = total ? `已选 ${picked} / ${total} 首` : '0 首';
+    if (!playlistRunning) {
+      playlistDownload.disabled = picked === 0;
+      playlistDownload.textContent = picked === total && total > 0
+        ? `下载全部 (${total})`
+        : `下载所选 (${picked})`;
+    }
+    playlistTracks.querySelectorAll('.track-item').forEach((li) => {
+      const idx = Number(li.dataset.index);
+      const on = playlistSelected.has(idx);
+      const cb = li.querySelector('.track-check');
+      if (cb) {
+        cb.checked = on;
+        cb.disabled = playlistRunning;
+      }
+      li.classList.toggle('unselected', !on);
+    });
+  }
+
+  if (playlistSelectAll) {
+    playlistSelectAll.addEventListener('change', () => {
+      if (playlistRunning || !playlistParsed) return;
+      const total = (playlistParsed.tracks || []).length;
+      playlistSelected.clear();
+      if (playlistSelectAll.checked) {
+        for (let i = 0; i < total; i += 1) playlistSelected.add(i);
+      }
+      updatePlaylistSelection();
+    });
+  }
+  if (playlistInvert) {
+    playlistInvert.addEventListener('click', () => {
+      if (playlistRunning || !playlistParsed) return;
+      const total = (playlistParsed.tracks || []).length;
+      for (let i = 0; i < total; i += 1) {
+        if (playlistSelected.has(i)) playlistSelected.delete(i);
+        else playlistSelected.add(i);
+      }
+      updatePlaylistSelection();
+    });
+  }
 
   const VER_ZH = {
     live: 'Live', instrumental: '伴奏', remix: 'Remix', cover: '翻唱',
@@ -1703,12 +2179,16 @@
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       playlistParsed = data;
       const tracks = data.tracks || [];
+      playlistSelected.clear();
+      for (let i = 0; i < tracks.length; i += 1) playlistSelected.add(i);
       playlistHead.hidden = !tracks.length;
       playlistEmpty.hidden = Boolean(tracks.length);
       playlistName.textContent = data.name || '歌单';
-      playlistCount.textContent = `${tracks.length} 首`;
       playlistTracks.innerHTML = tracks.map((t, i) => `
         <li class="track-item" data-index="${i}" data-state="pending">
+          <label class="track-check-wrap" title="勾选下载此曲">
+            <input type="checkbox" class="track-check" data-index="${i}" checked />
+          </label>
           <span class="track-idx">${i + 1}</span>
           <div class="track-main">
             <div class="track-title">${escapeHtml(t.title || '(未知)')}${t.version ? ` (${escapeHtml(VER_ZH[t.version] || t.version)})` : ''}</div>
@@ -1716,10 +2196,29 @@
           </div>
           <span class="track-state">${escapeHtml((window.PlaylistState?.STATE_LABELS || {}).pending || '等待')}</span>
         </li>`).join('');
+      playlistTracks.querySelectorAll('.track-item').forEach((li) => {
+        const idx = Number(li.dataset.index);
+        const cb = li.querySelector('.track-check');
+        if (cb) {
+          cb.addEventListener('change', () => {
+            if (playlistRunning) return;
+            if (cb.checked) playlistSelected.add(idx); else playlistSelected.delete(idx);
+            updatePlaylistSelection();
+          });
+          cb.addEventListener('click', (e) => e.stopPropagation());
+        }
+        li.addEventListener('click', (e) => {
+          if (playlistRunning || e.target.closest('.track-check-wrap')) return;
+          if (playlistSelected.has(idx)) playlistSelected.delete(idx); else playlistSelected.add(idx);
+          updatePlaylistSelection();
+        });
+      });
+      updatePlaylistSelection();
       playlistHint.textContent = `解析成功：共 ${tracks.length} 首`;
       playlistHint.className = 'hint ok';
     } catch (err) {
       playlistParsed = null;
+      playlistSelected.clear();
       playlistHead.hidden = true;
       playlistTracks.innerHTML = '';
       playlistEmpty.hidden = false;
@@ -1745,14 +2244,27 @@
     const value = source === 'txt' ? playlistText.value.trim() : playlistUrl.value.trim();
     if (!value) return;
 
+    const selectedIndices = [...playlistSelected].sort((a, b) => a - b);
+    if (!selectedIndices.length) { showToast('请至少勾选一首歌曲', 'warn'); return; }
+
     playlistRunning = true;
     playlistDownload.disabled = true;
     playlistDownload.textContent = '下载中…';
+    updatePlaylistSelection();
+    const totalAll = (playlistParsed.tracks || []).length;
+    for (let i = 0; i < totalAll; i += 1) {
+      if (playlistSelected.has(i)) {
+        setTrackState(i, 'pending', (window.PlaylistState?.STATE_LABELS || {}).pending || '等待');
+      } else {
+        setTrackState(i, 'skipped', '未选');
+      }
+    }
+
     resetDownloads();
     const task = {
       id: '__playlist__',
       title: playlistParsed.name || '歌单',
-      artist: `${(playlistParsed.tracks || []).length} 首`,
+      artist: `${selectedIndices.length} 首`,
       source,
       status: 'running',
       pct: 0,
@@ -1760,7 +2272,7 @@
       error: '',
       concurrency: { searching: 0, queued: 0, downloading: 0 },
     };
-    const tracker = window.PlaylistState?.createPlaylistTracker((playlistParsed.tracks || []).length);
+    const tracker = window.PlaylistState?.createPlaylistTracker(selectedIndices.length);
     const fallbackLabels = { searching: '搜索中', matched: '已匹配', queued: '等待下载', downloading: '下载中', processing: '后处理中', retry: '换源中', done: '已完成', failed: '失败', skipped: '已跳过' };
     dlTasks.push(task);
     dlCurrentId = task.id;
@@ -1770,27 +2282,28 @@
       const resp = await fetch('/api/playlist/download/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source, value }),
+        body: JSON.stringify({ source, value, indices: selectedIndices }),
       });
       if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
       let finished = null;
       await readNdjsonStream(resp, (e) => {
         const applied = tracker ? tracker.apply(e) : { changed: false };
-        if (applied.changed) {
+        const origIdx = Number.isInteger(e.index) ? selectedIndices[e.index] : undefined;
+        if (applied.changed && origIdx !== undefined) {
           const detail = e.type === 'track_selected'
             ? `${e.ext || ''} ${e.file_size || ''}`.trim()
             : '';
-          setTrackState(e.index, applied.state, applied.label + (detail ? ` · ${detail}` : ''));
+          setTrackState(origIdx, applied.state, applied.label + (detail ? ` · ${detail}` : ''));
         }
         if (e.type === 'log') {
           dlLog(e.text);
           return;
         }
         if (!tracker && ['track_start', 'track_selected', 'track_queued', 'track_downloading',
-          'track_processing', 'track_retry'].includes(e.type) && Number.isInteger(e.index)) {
+          'track_processing', 'track_retry'].includes(e.type) && origIdx !== undefined) {
           const st = { track_start: 'searching', track_selected: 'matched', track_queued: 'queued',
             track_downloading: 'downloading', track_processing: 'processing', track_retry: 'retry' }[e.type];
-          setTrackState(e.index, st, fallbackLabels[st] || st);
+          setTrackState(origIdx, st, fallbackLabels[st] || st);
         }
         switch (e.type) {
           case 'track_start':
@@ -1801,15 +2314,15 @@
           case 'track_retry':
             break;
           case 'track_done':
-            if (!tracker) setTrackState(e.index, 'done', '已完成');
+            if (!tracker && origIdx !== undefined) setTrackState(origIdx, 'done', '已完成');
             dlLog(e.text, 'ok');
             break;
           case 'track_skipped':
-            if (!tracker) setTrackState(e.index, 'skipped', `跳过：${e.error || ''}`);
+            if (!tracker && origIdx !== undefined) setTrackState(origIdx, 'skipped', `跳过：${e.error || ''}`);
             dlLog(e.text || `跳过：${e.error || ''}`, 'warn');
             break;
           case 'track_error':
-            if (!tracker) setTrackState(e.index, 'fail', '失败');
+            if (!tracker && origIdx !== undefined) setTrackState(origIdx, 'fail', '失败');
             dlLog(e.text, 'err');
             break;
           case 'fatal':
@@ -1843,8 +2356,7 @@
       showToast(err.message, 'err');
     } finally {
       playlistRunning = false;
-      playlistDownload.disabled = false;
-      playlistDownload.textContent = '一键下载全部';
+      updatePlaylistSelection();
       renderDownloads();
     }
   });
@@ -2062,6 +2574,153 @@
     playerTime.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
   });
 
+  /* ---------- Playlist Realtime Monitor ---------- */
+  const navWatchCount = $('navWatchCount');
+  const watchLiveTag = $('watchLiveTag');
+  const watchCheckAll = $('watchCheckAll');
+  const watchUrl = $('watchUrl');
+  const watchSyncExisting = $('watchSyncExisting');
+  const watchAddBtn = $('watchAddBtn');
+  const watchInterval = $('watchInterval');
+  const watchUpgrade = $('watchUpgrade');
+  const watchHint = $('watchHint');
+  const watchList = $('watchList');
+  const watchEventsWrap = $('watchEventsWrap');
+  const watchEvents = $('watchEvents');
+  const watchClearEvents = $('watchClearEvents');
+
+  function fmtWatchAgo(ts) {
+    if (!ts) return '未检查';
+    const sec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (sec < 10) return '刚刚';
+    if (sec < 60) return `${sec}s 前`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m 前`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}h 前`;
+    return `${Math.floor(sec / 86400)}d 前`;
+  }
+  function fmtWatchClock(ts) {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  function syncNavWatchBadge(activeCount) {
+    if (!navWatchCount) return;
+    const n = Number(activeCount) || 0;
+    navWatchCount.hidden = n <= 0;
+    navWatchCount.textContent = String(n);
+  }
+  function renderWatchState(d) {
+    if (!d || !watchList) return;
+    const cfg = d.config || {};
+    if (cfg.interval_sec && document.activeElement !== watchInterval) {
+      const val = String(cfg.interval_sec);
+      if ([...watchInterval.options].some((o) => o.value === val)) watchInterval.value = val;
+    }
+    if (document.activeElement !== watchUpgrade) {
+      watchUpgrade.checked = !!cfg.upgrade_quality;
+    }
+    syncNavWatchBadge(d.active_count);
+    const job = d.current_job;
+    if (job) {
+      watchLiveTag.classList.add('busy');
+      watchLiveTag.textContent = job.phase === 'downloading'
+        ? `下载中 · ${job.title || job.playlist_name || ''}`
+        : `检查中 · ${job.playlist_name || ''}`;
+    } else {
+      watchLiveTag.classList.remove('busy');
+      watchLiveTag.textContent = d.active_count ? `监控中 (${d.active_count})` : '空闲';
+    }
+    const pls = d.playlists || [];
+    if (!pls.length) {
+      watchList.innerHTML = '<div class="watch-empty">暂无监控歌单，粘贴链接后点击「添加监控」</div>';
+    } else {
+      watchList.innerHTML = pls.map((p) => {
+        const meta = [`${p.track_count || 0} 首`];
+        if (p.downloaded_count) meta.push(`已追新 ${p.downloaded_count}`);
+        meta.push(p.last_error || fmtWatchAgo(p.last_checked_at));
+        return `
+        <div class="watch-item${p.enabled ? '' : ' paused'}" data-id="${escapeHtml(p.id)}">
+          <span class="watch-plat">${escapeHtml(p.platform_label || p.platform || '')}</span>
+          <div class="watch-main">
+            <div class="watch-name" title="${escapeHtml(p.url || '')}">${escapeHtml(p.name || p.playlist_id)}</div>
+            <div class="watch-meta${p.last_error ? ' err' : ''}" title="${escapeHtml(p.last_error || '')}">${escapeHtml(meta.join(' · '))}</div>
+          </div>
+          <div class="watch-acts">
+            <button class="btn btn-outline btn-sm w-check" type="button">检查</button>
+            <input type="checkbox" class="switch w-toggle"${p.enabled ? ' checked' : ''} aria-label="启用监控" />
+            <button class="icon-btn w-del" type="button" aria-label="移除">✕</button>
+          </div>
+        </div>`;
+      }).join('');
+      watchList.querySelectorAll('.watch-item').forEach((row) => {
+        const id = row.dataset.id;
+        row.querySelector('.w-check').addEventListener('click', () => postWatch('/api/playlists/check', { id }, '已触发检查'));
+        row.querySelector('.w-toggle').addEventListener('change', (e) => postWatch('/api/playlists/toggle', { id, enabled: e.target.checked }));
+        row.querySelector('.w-del').addEventListener('click', () => postWatch('/api/playlists/remove', { id }, '已移除'));
+      });
+    }
+    const evts = d.events || [];
+    watchEventsWrap.hidden = !evts.length;
+    if (evts.length) {
+      const labelMap = { done: '已下载', skipped: '已跳过', fail: '失败' };
+      watchEvents.innerHTML = evts.map((e) => {
+        const songTxt = [e.title, e.artist].filter(Boolean).join(' - ');
+        return `
+        <div class="watch-evt">
+          <span class="watch-evt-time">${escapeHtml(fmtWatchClock(e.ts))}</span>
+          <span class="watch-evt-song" title="${escapeHtml(e.playlist_name + ' · ' + songTxt)}">${escapeHtml(songTxt)}</span>
+          ${e.detail ? `<span class="watch-evt-detail" title="${escapeHtml(e.detail)}">${escapeHtml(e.detail)}</span>` : ''}
+          <span class="watch-evt-badge ${escapeHtml(e.status)}">${labelMap[e.status] || escapeHtml(e.status)}</span>
+        </div>`;
+      }).join('');
+    }
+  }
+  async function loadWatchState() {
+    try {
+      const r = await fetch('/api/playlists');
+      if (r.ok) renderWatchState(await r.json());
+    } catch {}
+  }
+  async function postWatch(url, body, okMsg = '') {
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      renderWatchState(d);
+      if (okMsg) { watchHint.textContent = okMsg; watchHint.className = 'hint watch-hint ok'; }
+      return d;
+    } catch (err) {
+      watchHint.textContent = err.message;
+      watchHint.className = 'hint watch-hint err';
+      return null;
+    }
+  }
+  if (watchAddBtn) {
+    watchAddBtn.addEventListener('click', async () => {
+      const url = watchUrl.value.trim();
+      if (!url) { watchHint.textContent = '请输入歌单链接'; watchHint.className = 'hint watch-hint err'; return; }
+      watchAddBtn.disabled = true;
+      watchAddBtn.textContent = '添加中…';
+      const d = await postWatch('/api/playlists', {
+        url,
+        sync_existing: watchSyncExisting.checked,
+      }, watchSyncExisting.checked ? '已添加并开始同步存量' : '已添加（仅追新）');
+      watchAddBtn.disabled = false;
+      watchAddBtn.textContent = '添加监控';
+      if (d) { watchUrl.value = ''; watchSyncExisting.checked = false; }
+    });
+    watchUrl.addEventListener('keydown', (e) => { if (e.key === 'Enter') watchAddBtn.click(); });
+    watchCheckAll.addEventListener('click', () => postWatch('/api/playlists/check', {}, '已触发立即检查'));
+    watchClearEvents.addEventListener('click', () => postWatch('/api/playlists/clear-events', {}));
+    watchInterval.addEventListener('change', () => postWatch('/api/playlists/config', { interval_sec: +watchInterval.value }, '轮询间隔已更新'));
+    watchUpgrade.addEventListener('change', () => postWatch('/api/playlists/config', { upgrade_quality: watchUpgrade.checked }, '设置已保存'));
+  }
+
   /* ---------- Health Check ---------- */
   async function checkHealth() {
     if (searching) return;
@@ -2069,10 +2728,15 @@
       const r = await fetch('/api/health');
       if (!r.ok) throw new Error();
       const d = await r.json();
-      setStatus(
-        d.ready ? `服务就绪 · ${ALL_SOURCES.length || d.sources || 0} 个可用来源` : '依赖未就绪',
-        d.ready ? 'ok' : 'warn',
-      );
+      if (d.monitor) syncNavWatchBadge(d.monitor.active_count);
+      if (d.monitor && d.monitor.current_job && d.monitor.current_job.phase === 'downloading') {
+        setStatus(`监控下载：${d.monitor.current_job.title || ''}`, 'ok');
+      } else {
+        setStatus(
+          d.ready ? `服务就绪 · ${ALL_SOURCES.length || d.sources || 0} 个可用来源` : '依赖未就绪',
+          d.ready ? 'ok' : 'warn',
+        );
+      }
     } catch {
       setStatus('后端未连接', 'err');
     }
@@ -2094,6 +2758,10 @@
   applyOpacity();
   applyVolume();
   syncPlaylistMode();
+  loadWatchState();
+  setInterval(() => {
+    if (VIEWS.playlist && !VIEWS.playlist.hidden) loadWatchState();
+  }, 4000);
   loadSources().then(checkHealth);
   setInterval(checkHealth, 30000);
 

@@ -1,5 +1,5 @@
 # MusicDL Web — Node.js / Express
-# 构建: docker build -t musicdl-web:2.4-node .
+# 构建: docker build --platform linux/amd64 -t musicdl-web:2.5-node .
 FROM node:20-slim
 
 ENV NODE_ENV=production \

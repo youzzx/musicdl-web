@@ -20,8 +20,10 @@ Node 启动时如果找不到 Python 后端，会回退到内置的 6 个 Node �
 - 多平台搜索、在线试听、音量控制、进度拖动
 - 默认来源为 QQ 音乐、酷狗音乐、网易云音乐；来源选择会自动保存在浏览器，下次打开继续使用上次的选择
 - 下载支持 NDJSON 进度与日志；Node 模式下载落本机，独立 Python 模式落 `MUSICDL_OUTPUT`；搜索结果与歌单自动选源优先 FLAC
-- 歌单解析与批量下载：QQ 音乐、网易云音乐、酷狗音乐歌单，以及 TXT 歌单
-- 重复文件提示：Node 版按文件名和标题段判断，默认跳过重复项；Python 版另外支持按 ISRC 查重
+- 歌单解析与批量下载：QQ 音乐、网易云音乐、酷狗音乐歌单，以及 TXT 歌单；支持**单曲复选框勾选、全选、反选**选择性下载
+- **歌单实时监控与自动追新**（`backend/playlist_watcher.py`）：支持订阅 QQ 音乐 / 网易云音乐 / 酷狗音乐公开歌单，默认「仅追新」（记录当前存量基线，后台定时轮询发现新歌自动按最高音质下载），也支持勾选「含存量」补齐整张歌单
+- **多维版本感知查重**（`backend/dedup.py`）：综合 ISRC、基础标题、版本修饰词（自动区分原版、`Live`/不同场次演唱会、`Remix`、伴奏、`Acoustic`、`Taylor's Version`、语种版、变速版）、歌手集合、时长剪辑差异与音质等级；不同版本或翻唱自动放行，库内仅有 MP3 / 假无损而新源为真无损或 Hi-Res 时识别为「音质升级」并默认勾选继续
+- **严格设置预校验**：外观背景图直链实测加载成功才保存；各平台 VIP Cookie 校验关键鉴权字段并试初始化通过才保存；AI 翻译在保存前强制跑一次实连翻译测试，测试不通过不保存
 - QQ 音乐 / 网易云音乐 / 酷狗音乐官方解析（可选）：各自配置会员/登录 Cookie 并打开开关后走官方接口，失败或空结果自动回退普通解析；默认来源选择会记住上次勾选
 - 独立 Python 版额外提供：音频真无损/转码检测、Soulseek 来源（需安装 `aioslsk` 并开启）、AI 歌词翻译
 
@@ -87,27 +89,27 @@ npm run test:python
 ### Node 网关镜像
 
 ```bash
-docker build -t musicdl-web:2.4-node .
+docker build --platform linux/amd64 -t musicdl-web:2.5-node .
 docker run -d --name musicdl-web -p 127.0.0.1:8000:8000 \
   -e MUSICDL_REMOTE=http://your-musicdl-host:3000 \
   -v "$PWD/downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.4-node
+  musicdl-web:2.5-node
 ```
 
 或 `docker compose up -d`。
 
-**注意**：该镜像只包含 Node 代码，不包含 `backend/`、Python 或 `musicdl`。不设置 `MUSICDL_REMOTE` 时会回退到内置 6 来源模式，无法使用 Python 版的 50+ 来源、质量检测与 AI 翻译。
+**注意**：该镜像只包含 Node 代码，不包含 `backend/`、Python 或 `musicdl`。不设置 `MUSICDL_REMOTE` 时会回退到内置 6 来源模式，无法使用 Python 版的 50+ 来源、歌单实时监控、质量检测与 AI 翻译。
 
-### 独立 Python 镜像
+### 独立 Python 镜像（x86_64 / `linux/amd64`）
 
 ```bash
 cd backend
-docker build -t musicdl-web:2.4 .
+docker build --platform linux/amd64 -t musicdl-web:2.5 .
 docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
   -v "$PWD/../downloads:/app/downloads" \
   -v "$PWD/.cache:/app/.cache" \
-  musicdl-web:2.4
+  musicdl-web:2.5
 ```
 
 镜像内服务监听 `0.0.0.0:3000`（容器内已设置 `MUSICDL_PORT=3000`），包含 `ffmpeg` 和 `musicdl==2.14.2`。
@@ -122,7 +124,7 @@ docker run -d --name musicdl-web -p 127.0.0.1:3000:3000 \
 | `MUSICDL_PORT` | Node 3000 / Python 8000 | 监听端口；Node 版也兼容 `PORT` |
 | `MUSICDL_OUTPUT` | `./downloads` | 下载与曲库目录 |
 | `MUSICDL_CACHE` | `./.cache` | 凭证、AI 配置、质量索引等缓存目录 |
-| `MUSICDL_SEARCH_TIMEOUT` | `120` | 单次搜索超时（秒） |
+| `MUSICDL_SEARCH_TIMEOUT` | `180` | 单次搜索超时（秒） |
 | `MUSICDL_NETEASE_SEARCH_TIMEOUT` | `300` | 网易云单源搜索等待上限（秒），其它源仍用各自超时 |
 | `MUSICDL_PLAYLIST_TRACK_TIMEOUT` | `180` | 歌单单曲搜索超时（秒） |
 | `MUSICDL_PLAYLIST_SEARCH_WORKERS` | `4` | 同时搜索的歌曲数（允许 1–16） |
@@ -153,7 +155,8 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | POST | `/api/download` · `/api/download/stream` | 下载音频 |
 | POST | `/api/check-duplicates` | 检查重复文件 |
 | POST | `/api/playlist/parse` | 解析歌单 |
-| POST | `/api/playlist/download/stream` | 歌单并发流水线批量下载，NDJSON 流（事件含 `track_start`/`track_selected`/`track_queued`/`track_downloading`/`track_processing`/`track_retry`/`track_done`/`track_error`/`track_skipped`/`finished`） |
+| POST | `/api/playlist/download/stream` | 歌单并发流水线批量下载（支持 `indices` 勾选子集），NDJSON 流（事件含 `track_start`/`track_selected`/`track_queued`/`track_downloading`/`track_processing`/`track_retry`/`track_done`/`track_error`/`track_skipped`/`finished`） |
+| GET/POST | `/api/playlists` | 查看歌单实时监控状态 / 添加监控订阅（含 `/config` `/check` `/toggle` `/remove` `/clear-events`） |
 | GET | `/api/quality/status` | Python 版：质量检测索引汇总 |
 | POST | `/api/quality/scan` | Python 版：扫描下载目录进行质量检测 |
 
@@ -171,7 +174,9 @@ Node 网关和独立 Python 后端共用下列主要接口；质量检测接口�
 | `public/static/playlist-state.js` | 前端歌单状态机（与 Python 静态目录副本一致） |
 | `public/static/` | Node 版 WebUI 静态资源 |
 | `backend/server.py` | 独立 Python 后端主程序 |
+| `backend/dedup.py` | 多维版本感知曲库查重与音质升级判定引擎 |
 | `backend/playlist.py` | Python 歌单解析与逐曲匹配打分 |
+| `backend/playlist_watcher.py` | 歌单实时监控与自动追新下载守护模块 |
 | `backend/quality.py` | 音频质量检测与索引 |
 | `backend/scraper.py`、`backend/tagger.py`、`backend/translator.py` | 下载后刮削、标签读写、AI 歌词翻译 |
 | `backend/static/` | 独立 Python 版 WebUI 静态资源 |

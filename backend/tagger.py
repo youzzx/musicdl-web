@@ -343,7 +343,7 @@ def read_tags(path):
     """读回标签，用于验证。返回 dict。"""
     ext = os.path.splitext(path)[1].lower()
     out = {"path": path, "ext": ext, "tags": {}, "cover": False, "lyrics": False,
-           "bitrate": None, "samplerate": None, "channels": None, "duration": None}
+           "bitrate": None, "samplerate": None, "bits": None, "channels": None, "duration": None}
     try:
         if ext == ".mp3":
             from mutagen.mp3 import MP3
@@ -359,6 +359,7 @@ def read_tags(path):
                 out["lyrics"] = a.tags.getall("USLT") != []
                 out["cover"] = a.tags.getall("APIC") != []
             out.update(bitrate=a.info.bitrate, samplerate=a.info.sample_rate,
+                       bits=getattr(a.info, "bits_per_sample", None),
                        channels=a.info.channels, duration=a.info.length)
         elif ext == ".flac":
             from mutagen.flac import FLAC
@@ -370,6 +371,7 @@ def read_tags(path):
             out["lyrics"] = bool(a.get("LYRICS"))
             out["cover"] = bool(a.pictures)
             out.update(bitrate=a.info.bitrate, samplerate=a.info.sample_rate,
+                       bits=getattr(a.info, "bits_per_sample", None),
                        channels=a.info.channels, duration=a.info.length)
         elif ext in (".m4a", ".mp4", ".m4b", ".aac"):
             from mutagen.mp4 import MP4
@@ -387,6 +389,7 @@ def read_tags(path):
             out["lyrics"] = bool(a.get("\xa9lyr"))
             out["cover"] = bool(a.get("covr"))
             out.update(bitrate=a.info.bitrate, samplerate=a.info.sample_rate,
+                       bits=getattr(a.info, "bits_per_sample", None),
                        channels=a.info.channels, duration=a.info.length)
         elif ext in (".ogg", ".oga", ".opus"):
             from mutagen import File
@@ -414,7 +417,9 @@ def read_tags(path):
                         out["tags"][name] = str(fr)
                 out["lyrics"] = a.tags.getall("USLT") != []
                 out["cover"] = a.tags.getall("APIC") != []
-            out.update(samplerate=a.info.sample_rate, channels=a.info.channels,
+            out.update(samplerate=a.info.sample_rate,
+                       bits=getattr(a.info, "bits_per_sample", None),
+                       channels=a.info.channels,
                        duration=a.info.length)
         elif ext in (".aiff", ".aif"):
             from mutagen.aiff import AIFF
@@ -430,7 +435,9 @@ def read_tags(path):
                         out["tags"][name] = str(fr)
                 out["lyrics"] = a.tags.getall("USLT") != []
                 out["cover"] = a.tags.getall("APIC") != []
-            out.update(samplerate=a.info.sample_rate, channels=a.info.channels,
+            out.update(samplerate=a.info.sample_rate,
+                       bits=getattr(a.info, "bits_per_sample", None),
+                       channels=a.info.channels,
                        duration=a.info.length)
         else:
             out["error"] = f"不支持的格式 {ext}"

@@ -7,11 +7,28 @@
 否则时间轴就废了。所以采用「整段交给模型，要求逐行保持时间戳」的策略，
 并按行数分块，避免超出上下文。
 """
+import ipaddress
 import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_local_or_lan_url(url):
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost",) or host.endswith((".local", ".lan", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
 
 CONFIG_FILE_NAME = "ai-config.json"
 
@@ -185,10 +202,11 @@ def _chat(cfg, messages, timeout=None):
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
         "Authorization": "Bearer " + str(cfg.get("api_key") or ""),
-        "User-Agent": "MusicDL-Web/1.0",
+        "User-Agent": "MusicDL-Web/2.5",
     })
+    open_fn = _DIRECT_OPENER.open if _is_local_or_lan_url(url) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(req, timeout=timeout or cfg.get("timeout") or 90) as resp:
+        with open_fn(req, timeout=timeout or cfg.get("timeout") or 90) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = ""

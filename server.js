@@ -108,7 +108,7 @@ const OUTPUT_DIR = path.resolve(process.env.MUSICDL_OUTPUT || path.join(__dirnam
 const CACHE_DIR = path.resolve(process.env.MUSICDL_CACHE || path.join(__dirname, '.cache'));
 const HOST = process.env.MUSICDL_HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || process.env.MUSICDL_PORT || 3000);
-const SEARCH_TIMEOUT_MS = Number(process.env.MUSICDL_SEARCH_TIMEOUT || 120) * 1000;
+const SEARCH_TIMEOUT_MS = Number(process.env.MUSICDL_SEARCH_TIMEOUT || 180) * 1000;
 const PLAYLIST_TRACK_TIMEOUT_MS = Number(process.env.MUSICDL_PLAYLIST_TRACK_TIMEOUT || 180) * 1000;
 const PLAYLIST_DOWNLOAD_TIMEOUT_MS = Math.max(PLAYLIST_TRACK_TIMEOUT_MS, 600000);
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
@@ -544,6 +544,7 @@ app.get(['/', '/index.html'], (_req, res) => {
 app.get('/api/health', async (_req, res) => {
   if (!isRemoteEnabled()) {
     return res.json({
+      version: '2.5',
       ready: true,
       sources: REGISTERED_SOURCES.length,
       output_dir: OUTPUT_DIR,
@@ -561,12 +562,14 @@ app.get('/api/health', async (_req, res) => {
     if (r.ok) remoteHealth = r.data;
   } catch {}
   res.json({
+    version: '2.5',
     ready: Boolean(remoteHealth?.ready),
     sources: REMOTE_SOURCES.length || remoteHealth?.sources || 0,
     output_dir: OUTPUT_DIR,
     error: remoteHealth ? null : `本地搜索后端不可用：${getRemoteBase()}`,
     search_engine: 'remote',
     remote: remoteHealth,
+    monitor: remoteHealth?.monitor || null,
     soulseek: {
       available: false,
       reason: 'Soulseek P2P source is disabled in Node.js web runtime',
@@ -598,12 +601,35 @@ app.get('/api/sources', async (_req, res) => {
 });
 
 // Credentials
-app.get('/api/cookies', (_req, res) => {
+app.get('/api/cookies', async (_req, res) => {
+  if (isRemoteEnabled()) {
+    try {
+      const r = await remoteRequest('/api/cookies');
+      if (r.ok) return res.json(r.data);
+    } catch {}
+  }
   res.json(credentialsPayload());
 });
 
-app.post('/api/cookies', (req, res) => {
-  saveCredentials(req.body || {});
+app.post('/api/cookies', async (req, res) => {
+  if (isRemoteEnabled()) {
+    try {
+      const r = await remoteRequest('/api/cookies', { method: 'POST', body: req.body || {} });
+      if (!r.ok) {
+        return res.status(r.status || 400).json(r.data || { error: '凭证校验未通过' });
+      }
+      REMOTE_SOURCES = [];
+      saveCredentials(req.body || {});
+      return res.json(r.data);
+    } catch (err) {
+      return res.status(502).json({ error: `后端凭证校验失败：${err.message || err}` });
+    }
+  }
+  const body = req.body || {};
+  if (!body.clear && !Object.keys(body).length) {
+    return res.status(400).json({ error: '未检测到任何有效凭证修改，无法保存', field_errors: { _form: '请先填写或修改需要保存的凭证' } });
+  }
+  saveCredentials(body);
   const payload = credentialsPayload();
   payload.available = REGISTERED_SOURCES.length;
   payload.unavailable = 0;
@@ -611,11 +637,28 @@ app.post('/api/cookies', (req, res) => {
 });
 
 // AI translation config & test
-app.get('/api/ai', (_req, res) => {
+app.get('/api/ai', async (_req, res) => {
+  if (isRemoteEnabled()) {
+    try {
+      const r = await remoteRequest('/api/ai');
+      if (r.ok) return res.json(r.data);
+    } catch {}
+  }
   res.json(aiPayload());
 });
 
-app.post('/api/ai', (req, res) => {
+app.post('/api/ai', async (req, res) => {
+  if (isRemoteEnabled()) {
+    try {
+      const r = await remoteRequest('/api/ai', { method: 'POST', body: req.body || {} });
+      if (!r.ok) {
+        return res.status(r.status || 400).json(r.data || { error: 'AI 配置校验未通过' });
+      }
+      return res.json(r.data);
+    } catch (err) {
+      return res.status(502).json({ error: `后端 AI 配置校验失败：${err.message || err}` });
+    }
+  }
   const old = translator.loadConfig(CACHE_DIR);
   const incoming = { ...(req.body || {}) };
   const key = String(incoming.api_key || '').trim();
@@ -625,8 +668,30 @@ app.post('/api/ai', (req, res) => {
   if (incoming.clear_api_key) {
     incoming.api_key = '';
   }
-  translator.saveConfig(CACHE_DIR, incoming);
-  res.json(aiPayload());
+  const candidate = {
+    ...old,
+    ...incoming,
+    enabled: 'enabled' in incoming ? Boolean(incoming.enabled) : Boolean(old.enabled),
+    base_url: String(incoming.base_url ?? old.base_url ?? '').trim(),
+    model: String(incoming.model ?? old.model ?? '').trim(),
+    target_lang: String(incoming.target_lang ?? old.target_lang ?? '中文').trim(),
+  };
+  const isDisableOnly = Boolean(old.enabled) && !candidate.enabled && !incoming.clear_api_key;
+  if (!isDisableOnly && !incoming.clear_api_key) {
+    const fieldErrors = {};
+    if (!candidate.base_url) fieldErrors.base_url = '请填写 API 地址';
+    if (!candidate.model) fieldErrors.model = '请填写模型名称';
+    if (!candidate.api_key) fieldErrors.api_key = '请填写有效的 API Key';
+    if (Object.keys(fieldErrors).length) {
+      return res.status(400).json({ error: Object.values(fieldErrors)[0], field_errors: fieldErrors });
+    }
+    const [ok, message] = await translator.testConfig(candidate);
+    if (!ok) {
+      return res.status(400).json({ error: `AI 连接测试未通过，未保存：${message}`, test_failed: true });
+    }
+  }
+  translator.saveConfig(CACHE_DIR, candidate);
+  res.json({ ...aiPayload(), tested: !isDisableOnly && !incoming.clear_api_key });
 });
 
 app.post('/api/ai/test', async (req, res) => {
@@ -950,11 +1015,18 @@ app.post('/api/search/stream', async (req, res) => {
 });
 
 // Duplicate checking
-app.post('/api/check-duplicates', (req, res) => {
+app.post('/api/check-duplicates', async (req, res) => {
   let ids = req.body?.ids;
   if (!ids && req.body?.id) ids = [req.body.id];
   ids = Array.isArray(ids) ? ids.map((i) => String(i)) : [];
   if (!ids.length) return res.status(400).json({ error: 'ids 必填' });
+
+  if (isRemoteEnabled() && ids.every((rid) => isRemoteSong(SEARCH_CACHE.get(rid)))) {
+    try {
+      const r = await remoteRequest('/api/check-duplicates', { method: 'POST', body: { ids } });
+      if (r.ok && r.data) return res.json(r.data);
+    } catch {}
+  }
 
   const lib = buildLibraryIndex();
   const items = [];
@@ -1049,6 +1121,33 @@ app.post('/api/download/stream', async (req, res) => {
   }
 });
 
+// Playlist real-time monitor proxy (backed by Python backend/playlist_watcher.py)
+app.get('/api/playlists', async (_req, res) => {
+  if (!isRemoteEnabled()) {
+    return res.json({ config: { interval_sec: 300, sources: ['QQMusicClient', 'KugouMusicClient', 'NeteaseMusicClient'], upgrade_quality: false }, playlists: [], events: [], current_job: null, active_count: 0 });
+  }
+  try {
+    const r = await remoteRequest('/api/playlists');
+    res.status(r.status || 200).json(r.data);
+  } catch (err) {
+    res.status(502).json({ error: `歌单监控后端不可用：${err.message || err}` });
+  }
+});
+
+for (const sub of ['', '/config', '/check', '/toggle', '/remove', '/clear-events']) {
+  app.post(`/api/playlists${sub}`, async (req, res) => {
+    if (!isRemoteEnabled()) {
+      return res.status(503).json({ error: '歌单实时监控需启用 Python 后端（backend/server.py）' });
+    }
+    try {
+      const r = await remoteRequest(`/api/playlists${sub}`, { method: 'POST', body: req.body || {} });
+      res.status(r.status || 200).json(r.data);
+    } catch (err) {
+      res.status(502).json({ error: `歌单监控请求失败：${err.message || err}` });
+    }
+  });
+}
+
 // Playlist parse
 app.post('/api/playlist/parse', async (req, res) => {
   const source = String(req.body?.source || '').trim().toLowerCase();
@@ -1086,10 +1185,26 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     return res.end();
   }
 
-  const tracks = parsed.tracks || [];
+  let tracks = parsed.tracks || [];
   if (!tracks.length) {
     emit({ type: 'fatal', error: '歌单里没有歌曲' });
     return res.end();
+  }
+  if (Array.isArray(req.body?.indices)) {
+    const seen = new Set();
+    const picked = [];
+    for (const raw of req.body.indices) {
+      const ii = Number(raw);
+      if (Number.isInteger(ii) && ii >= 0 && ii < tracks.length && !seen.has(ii)) {
+        seen.add(ii);
+        picked.push(tracks[ii]);
+      }
+    }
+    tracks = picked;
+    if (!tracks.length) {
+      emit({ type: 'fatal', error: '请至少选择一首歌曲' });
+      return res.end();
+    }
   }
   const total = tracks.length;
   emit({ type: 'playlist', name: parsed.name, source, total, tracks });
@@ -1102,7 +1217,7 @@ app.post('/api/playlist/download/stream', async (req, res) => {
     kugou: ['KugouMusicClient'],
   };
   const fallback = isRemoteEnabled()
-    ? ['KuwoMusicClient', 'MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient']
+    ? ['QQMusicClient', 'KugouMusicClient', 'NeteaseMusicClient']
     : ['NeteaseMusicClient', 'ITunesMusicClient', 'DeezerMusicClient', 'AudiusMusicClient'];
   const sources = [...new Set([...(pref[source] || []), ...fallback])].filter((s) => avail.includes(s));
   if (!sources.length) {
