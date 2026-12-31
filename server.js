@@ -1304,6 +1304,10 @@ app.post('/api/playlist/download/stream', async (req, res) => {
                 source: song.source,
               });
             }
+            const [bestNow] = playlist.pickBest(candidates, t);
+            if (bestNow && String(bestNow.ext || '').replace(/^\./, '').toLowerCase() === 'flac') {
+              setTimeout(() => local.abort(), 2000).unref?.();
+            }
           } catch (err) {
             if (!local.signal.aborted) errors.push(`${src}: ${err.message || err}`);
             else if (!signal.aborted) errors.push(`${src}: 超时`);
@@ -1370,8 +1374,8 @@ app.post('/api/playlist/download/stream', async (req, res) => {
       searchWorkers: concurrency.searchWorkers,
       downloadWorkers: concurrency.downloadWorkers,
       downloadQueue: concurrency.downloadQueue,
-      // searchWorker 自己会在单曲超时时带着已返回的候选收尾，管道多留 2 秒余量
-      searchTimeoutMs: PLAYLIST_TRACK_TIMEOUT_MS + 2000,
+      // searchWorker 自己会在单曲超时时带着已返回的候选收尾，管道多留 25 秒余量防止抢跑腰斩
+      searchTimeoutMs: PLAYLIST_TRACK_TIMEOUT_MS + 25000,
       downloadTimeoutMs: PLAYLIST_DOWNLOAD_TIMEOUT_MS,
       signal: batchController.signal,
     });

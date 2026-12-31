@@ -2287,6 +2287,7 @@
       if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
       let finished = null;
       await readNdjsonStream(resp, (e) => {
+        if (!e || e.type === 'ping') return;
         const applied = tracker ? tracker.apply(e) : { changed: false };
         const origIdx = Number.isInteger(e.index) ? selectedIndices[e.index] : undefined;
         if (applied.changed && origIdx !== undefined) {

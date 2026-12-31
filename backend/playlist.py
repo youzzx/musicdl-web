@@ -93,6 +93,7 @@ def parse_qq(value):
     tracks = []
     for s in cd.get("songlist") or []:
         name = s.get("songname") or s.get("title") or s.get("name") or ""
+        album_obj = s.get("album") if isinstance(s.get("album"), dict) else {}
         tracks.append({
             "title": clean_title(name) or str(name),
             "version": extract_version(name),
@@ -100,6 +101,9 @@ def parse_qq(value):
                         if isinstance(x, dict) and x.get("name")],
             "raw_title": name,
             "mid": s.get("songmid") or s.get("mid"),
+            "album": album_obj.get("title") or album_obj.get("name") or s.get("albumname") or "",
+            "albummid": album_obj.get("mid") or s.get("albummid") or "",
+            "duration_s": int(float(s.get("interval") or 0)),
         })
     return {"name": cd.get("dissname") or ("QQ歌单 %s" % playlist_id),
             "source": "qq", "playlist_id": playlist_id, "tracks": tracks}
@@ -157,6 +161,7 @@ def parse_netease(value):
             continue
         name = s.get("name") or ""
         extra = " ".join((s.get("alia") or []) + (s.get("tns") or []))
+        al_obj = s.get("al") if isinstance(s.get("al"), dict) else {}
         tracks.append({
             "title": clean_title(name) or str(name),
             "version": extract_version(name) or extract_version(extra),
@@ -164,6 +169,9 @@ def parse_netease(value):
                         if isinstance(a, dict) and a.get("name")],
             "raw_title": name,
             "id": s.get("id"),
+            "album": al_obj.get("name") or "",
+            "cover_url": al_obj.get("picUrl") or "",
+            "duration_s": int(float(s.get("dt") or 0) / 1000.0),
         })
     return {"name": pl.get("name") or ("网易云歌单 %s" % playlist_id),
             "source": "netease", "playlist_id": playlist_id, "tracks": tracks}
@@ -239,6 +247,8 @@ def parse_kugou(value):
             "artists": artists,
             "raw_title": name,
             "hash": s.get("hash"),
+            "album": s.get("album_name") or "",
+            "duration_s": int(float(s.get("duration") or 0) or (float(s.get("timelen") or 0) / 1000.0)),
         })
     return {"name": "酷狗歌单 %s" % playlist_id,
             "source": "kugou", "playlist_id": playlist_id, "tracks": tracks}

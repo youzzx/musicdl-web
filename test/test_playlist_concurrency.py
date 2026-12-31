@@ -369,6 +369,86 @@ class PlaylistQualityTests(unittest.TestCase):
         best, _ = server.playlist.pick_best(candidates, wanted)
         self.assertEqual(best["ext"], "flac")
 
+    def test_fast_flac_exits_early_without_waiting_for_hung_netease(self):
+        old_timeout = server.PLAYLIST_TRACK_TIMEOUT
+        old_flac_grace = server.PLAYLIST_FLAC_GRACE_SEC
+        try:
+            server.PLAYLIST_TRACK_TIMEOUT = 1.5
+            server.PLAYLIST_FLAC_GRACE_SEC = 0.08
+
+            def fake_search_one(client, src, kw):
+                if src == "QQMusicClient":
+                    return [types.SimpleNamespace(
+                        source="QQMusicClient", song_name="晴天", singers="周杰伦",
+                        album="叶惠美", ext="flac", file_size="31.0 MB",
+                        with_valid_download_url=True,
+                    )]
+                time.sleep(3.0)  # 模拟网易云/酷狗第三方解析卡死超时
+                return []
+
+            t0 = time.monotonic()
+            with mock.patch.object(server, "available_sources",
+                                   return_value=["QQMusicClient", "NeteaseMusicClient", "KugouMusicClient"]), \
+                    mock.patch.object(server, "get_client", return_value=object()), \
+                    mock.patch.object(server, "_search_one_source", side_effect=fake_search_one):
+                res = server._playlist_search_tracks(
+                    [{"title": "晴天", "artists": ["周杰伦"]}],
+                    ["QQMusicClient", "NeteaseMusicClient", "KugouMusicClient"],
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.7, "已命中 FLAC 时应提前退出，不等慢源卡满超时")
+            self.assertIsNotNone(res[0]["chosen"])
+            self.assertEqual(res[0]["chosen"]["ext"], "flac")
+            self.assertEqual(res[0]["chosen"]["source"], "QQMusicClient")
+        finally:
+            server.PLAYLIST_TRACK_TIMEOUT = old_timeout
+            server.PLAYLIST_FLAC_GRACE_SEC = old_flac_grace
+
+    def test_hung_netease_never_discards_partial_candidate_before_outer_timeout(self):
+        old_timeout = server.PLAYLIST_TRACK_TIMEOUT
+        old_upgrade_grace = server.PLAYLIST_UPGRADE_GRACE_SEC
+        try:
+            server.PLAYLIST_TRACK_TIMEOUT = 0.35
+            server.PLAYLIST_UPGRADE_GRACE_SEC = 0.15
+
+            def fake_search_one(client, src, kw):
+                if src == "QQMusicClient":
+                    return [types.SimpleNamespace(
+                        source="QQMusicClient", song_name="晴天", singers="周杰伦",
+                        album="叶惠美", ext="mp3", file_size="9.5 MB",
+                        with_valid_download_url=True,
+                    )]
+                time.sleep(2.5)  # 模拟 Netease 超出 PLAYLIST_TRACK_TIMEOUT（原 300s 倒挂场景）
+                return []
+
+            events = []
+            with mock.patch.object(server, "available_sources",
+                                   return_value=["QQMusicClient", "NeteaseMusicClient"]), \
+                    mock.patch.object(server, "get_client", return_value=object()), \
+                    mock.patch.object(server, "_search_one_source", side_effect=fake_search_one):
+                def search_fn(idx, track, task_dir, cancel_event):
+                    return server._playlist_search_tracks(
+                        [track], ["QQMusicClient", "NeteaseMusicClient"],
+                        task_dir=task_dir, cancel_event=cancel_event,
+                    )[0]
+
+                server._playlist_run_pipeline(
+                    [{"title": "晴天", "artists": ["周杰伦"]}],
+                    ["QQMusicClient", "NeteaseMusicClient"],
+                    lambda e: events.append(e) or True,
+                    search_fn,
+                    lambda *a: {"ok": True, "saved": [{"save_path": "/tmp/晴天.mp3"}], "error": ""},
+                    2, 2, 4,
+                    search_timeout=server.PLAYLIST_TRACK_TIMEOUT + 1.0,
+                    download_timeout=2.0,
+                )
+            fin = [e for e in events if e["type"] == "finished"][0]
+            self.assertEqual(fin["ok"], 1, f"即使慢源卡死也不应触发外层超时丢弃已有候选: {events}")
+            self.assertEqual(fin["failed"], 0)
+        finally:
+            server.PLAYLIST_TRACK_TIMEOUT = old_timeout
+            server.PLAYLIST_UPGRADE_GRACE_SEC = old_upgrade_grace
+
 
 class QqOfficialTests(unittest.TestCase):
     def test_official_cookie_only_when_enabled_and_present(self):

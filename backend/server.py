@@ -96,6 +96,226 @@ try:
 except Exception as exc:  # noqa: BLE001
     MUSICDL_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
+
+# ---------------------------------------------------------------------------
+# musicdl 运行期加速与熔断补丁（不改动 site-packages 源码）
+# ---------------------------------------------------------------------------
+_PARSER_STATS_LOCK = threading.Lock()
+_PARSER_STATS = {}  # (source, fn_name) -> {"ok": int, "consec_fail": int, "cooldown_until": float, "avg_s": float}
+_PARSER_COOLDOWN_SEC = 600.0
+
+
+def _install_musicdl_accelerators():
+    """修复上游 QQ 未签名搜索返回 code=2001 空结果，并为三大源第三方解析器加自适应胜者优先 + 死链熔断。
+
+    背景：musicdl 的 QQ/网易云/酷狗每个搜索候选会按固定顺序串行请求 11~30 个第三方解析接口；
+    一旦排在前面的几个接口失效（401/403/502 或海外节点连接超时 10~20s），每首歌都会重复白等百秒以上，
+    在歌单批量下载时直接引发大面积超时。通过进程内健康度表：
+      1) 成功返回有效音频直链的接口自动置顶，后续曲目秒级命中；
+      2) 连续 2 次报错/超时的死链熔断冷却 10 分钟（若全部冷却则每次探活 1 个最早冷却接口自动恢复）。
+    """
+    if not MUSICDL_AVAILABLE:
+        return
+    try:
+        import copy as _copy
+        from musicdl.modules.sources.qq import QQMusicClient
+        from musicdl.modules.sources.netease import NeteaseMusicClient
+        from musicdl.modules.sources.kugou import KugouMusicClient
+        from musicdl.modules.utils.qqutils import QQMusicClientUtils, Credential, SongFileType
+        from musicdl.modules.utils.neteaseutils import DEFAULT_COOKIES as _NE_DEFAULT_COOKIES, MUSIC_QUALITIES as _NE_QUALITIES
+        from musicdl.modules.utils import SongInfo, AudioLinkTester
+    except Exception:  # noqa: BLE001
+        return
+
+    if getattr(QQMusicClient, "_musicdl_web_patched", False):
+        return
+    QQMusicClient._musicdl_web_patched = True
+
+    # 1) QQ 音乐搜索接口必须走签名端点 musics.fcg?sign=...（未签名 musicu.fcg 现返回 code=2001 无结果）
+    def _qq_signed_constructsearchurls(self, keyword, rule=None, request_overrides=None):
+        rule, request_overrides = rule or {}, request_overrides or {}
+        default_rule = {
+            "searchid": QQMusicClientUtils.randomsearchid(),
+            "query": keyword,
+            "search_type": 0,
+            "num_per_page": self.search_size_per_page,
+            "page_num": 1,
+            "highlight": 1,
+            "grp": 1,
+        }
+        default_rule.update(rule)
+        search_urls, page_size, count = [], self.search_size_per_page, 0
+        cred = Credential().fromcookiesdict(self.default_cookies or request_overrides.get("cookies", {}))
+        while self.search_size_per_source > count:
+            page_rule = _copy.deepcopy(default_rule)
+            page_rule["num_per_page"] = page_size
+            page_rule["page_num"] = int(count // page_size) + 1
+            payload = QQMusicClientUtils.buildrequestdata(
+                params=page_rule,
+                module="music.search.SearchCgiService",
+                method="DoSearchForQQMusicMobile",
+                credential=cred,
+            )
+            search_urls.append({
+                "url": QQMusicClientUtils.enc_endpoint,
+                "data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                "params": {"sign": QQMusicClientUtils.sign(payload)},
+                "page_no": int(count // page_size) + 1,
+            })
+            count += page_size
+        return search_urls
+
+    QQMusicClient._constructsearchurls = _qq_signed_constructsearchurls
+
+    # 2) 未配置 QQ VIP Cookie 时，_parsewithofficialapiv1 无需轮询全部 10 档会员音质（省去 40s 空跑）
+    _orig_qq_official = QQMusicClient._parsewithofficialapiv1
+
+    def _qq_fast_official(self, search_result, song_info_flac=None, lossless_quality_is_sufficient=True,
+                          lossless_quality_definitions=("flac", "ogg"), request_overrides=None):
+        req_ov = request_overrides or {}
+        has_ck = bool(self.default_cookies or req_ov.get("cookies"))
+        if has_ck:
+            return _orig_qq_official(
+                self, search_result=search_result, song_info_flac=song_info_flac,
+                lossless_quality_is_sufficient=lossless_quality_is_sufficient,
+                lossless_quality_definitions=lossless_quality_definitions,
+                request_overrides=req_ov,
+            )
+        if song_info_flac is not None and getattr(song_info_flac, "with_valid_download_url", False):
+            return song_info_flac
+        # 无 Cookie 时仅快速尝试最低两档公开试听/标准音质，避免 10 档全试耗时 40s+
+        orig_qualities = SongFileType.SORTED_QUALITIES.value
+        try:
+            return _orig_qq_official(
+                self, search_result=search_result, song_info_flac=song_info_flac,
+                lossless_quality_is_sufficient=True,
+                lossless_quality_definitions=lossless_quality_definitions,
+                request_overrides=req_ov,
+            ) if len(orig_qualities) <= 2 else SongInfo(source=self.source)
+        except Exception:  # noqa: BLE001
+            return song_info_flac or SongInfo(source=self.source)
+
+    QQMusicClient._parsewithofficialapiv1 = _qq_fast_official
+
+    # 3) 三大源第三方解析接口自适应排序 + 死链冷却熔断
+    parser_chains = {
+        (QQMusicClient, "QQMusicClient"): (
+            lambda self, ro: bool(self.default_cookies or ro.get("cookies")),
+            lambda self, sr: SongInfo(source=self.source, raw_data={"search": sr, "download": {}, "lyric": {}}),
+            [
+                "_parsewithcyapi", "_parsewithvkeysapi", "_parsewithxcvtsapi",
+                "_parsewithyutangxiaowuapi", "_parsewithqqovoapi", "_parsewithnkiapi",
+                "_parsewithhk0ccapi", "_parsewithmikusapi", "_parsewithxunhuisiapi",
+                "_parsewithlzmhhhapi", "_parsewithxianyuwapi", "_parsewithlpzapi",
+                "_parsewithchkszapi", "_parsewithtangapi", "_parsewithlxmusicapi",
+            ],
+        ),
+        (NeteaseMusicClient, "NeteaseMusicClient"): (
+            lambda self, ro: bool((ck := (self.default_cookies or ro.get("cookies"))) and ck != _NE_DEFAULT_COOKIES),
+            lambda self, sr: SongInfo(source=self.source, raw_data={"search": sr, "download": {}, "lyric": {}, "quality": _NE_QUALITIES[-1]}),
+            [
+                "_parsewithbileizhenapi", "_parsewithhaitangwapi", "_parsewithgdstudioapi",
+                "_parsewithtmetuapi", "_parsewithxuanluogeapi", "_parsewithkangqiovoapi",
+                "_parsewithznnuapi", "_parsewithxiaoqinapi", "_parsewithvincentzyu233api",
+                "_parsewithjfjtapi", "_parsewithxunjinluapi", "_parsewithbugpkapi",
+                "_parsewithxingmianapi", "_parsewithrrvennapi", "_parsewithguyueiapi",
+                "_parsewithcunyuapi", "_parsewithnanorockyapi", "_parsewithyutangxiaowuapi",
+                "_parsewithcocodownloaderapi", "_parsewithffapi", "_parsewithqjqqapi",
+                "_parsewithbyfunsapi", "_parsewithxiaotapi", "_parsewithxcvtsapi",
+                "_parsewithxianyuwapi", "_parsewithlzmhhhapi", "_parsewithchkszapi",
+                "_parsewithrxtoolapi", "_parsewithceseetapi", "_parsewithmanshuoapi",
+            ],
+        ),
+        (KugouMusicClient, "KugouMusicClient"): (
+            lambda self, ro: bool(self.default_cookies or ro.get("cookies")),
+            lambda self, sr: SongInfo(source=self.source, raw_data={"search": sr, "download": {}, "lyric": {}}),
+            [
+                "_parsewithhaitangwapi", "_parsewithbakaapi", "_parsewithcocodownloaderapi",
+                "_parsewith90svipapi", "_parsewithtomapi", "_parsewithjbsouapi",
+                "_parsewithqqovoapi", "_parsewithlzmhhhapi", "_parsewithxianyuwapi",
+                "_parsewith317akapi", "_parsewithchkszapi",
+            ],
+        ),
+    }
+
+    def _make_smart_thirdparty(src_name, has_cookie_fn, empty_fn, method_names):
+        def _smart_parse(self, search_result, request_overrides=None):
+            ro = request_overrides or {}
+            if has_cookie_fn(self, ro):
+                return empty_fn(self, search_result)
+            now = time.monotonic()
+            active_list = []
+            cooled_list = []
+            with _PARSER_STATS_LOCK:
+                for order_idx, mname in enumerate(method_names):
+                    if not hasattr(self, mname):
+                        continue
+                    st = _PARSER_STATS.get((src_name, mname))
+                    if st and st["cooldown_until"] > now:
+                        cooled_list.append((st["cooldown_until"], order_idx, mname))
+                    else:
+                        ok_cnt = st["ok"] if st else 0
+                        cf = st["consec_fail"] if st else 0
+                        avg_s = st["avg_s"] if st else 5.0
+                        # 已验证成功过的接口按（成功优先、低耗时优先）排到最前；未试过的保持原优先级
+                        tier = 0 if ok_cnt > 0 else 1
+                        active_list.append(((tier, cf, round(avg_s, 1), order_idx), mname))
+            active_list.sort(key=lambda x: x[0])
+            run_names = [m for _, m in active_list]
+            # 若所有接口都在冷却期，每次放行 1 个最早进入冷却的接口做自愈探活
+            if not run_names and cooled_list:
+                cooled_list.sort(key=lambda x: x[0])
+                run_names = [cooled_list[0][2]]
+            elif cooled_list and not any((_PARSER_STATS.get((src_name, m)) or {}).get("ok") for m in run_names):
+                # 尚无任何成功接口且部分在冷却时，末尾追加 1 个最早冷却接口兜底
+                cooled_list.sort(key=lambda x: x[0])
+                run_names.append(cooled_list[0][2])
+
+            last_song = empty_fn(self, search_result)
+            for mname in run_names:
+                fn = getattr(self, mname, None)
+                if fn is None:
+                    continue
+                t0 = time.monotonic()
+                ok_hit = False
+                si = empty_fn(self, search_result)
+                try:
+                    si = fn(search_result, ro)
+                    ok_hit = bool(
+                        si is not None
+                        and getattr(si, "with_valid_download_url", False)
+                        and getattr(si, "ext", None) in AudioLinkTester.VALID_AUDIO_EXTS
+                    )
+                except Exception:  # noqa: BLE001
+                    ok_hit = False
+                dt = time.monotonic() - t0
+                with _PARSER_STATS_LOCK:
+                    st = _PARSER_STATS.setdefault(
+                        (src_name, mname),
+                        {"ok": 0, "consec_fail": 0, "cooldown_until": 0.0, "avg_s": dt},
+                    )
+                    st["avg_s"] = st["avg_s"] * 0.6 + dt * 0.4
+                    if ok_hit:
+                        st["ok"] += 1
+                        st["consec_fail"] = 0
+                        st["cooldown_until"] = 0.0
+                    else:
+                        st["consec_fail"] += 1
+                        if st["consec_fail"] >= 2:
+                            st["cooldown_until"] = time.monotonic() + _PARSER_COOLDOWN_SEC
+                if ok_hit:
+                    return si
+                last_song = si if si is not None else last_song
+            return last_song
+
+        return _smart_parse
+
+    for (cls, sname), (ck_fn, emp_fn, mnames) in parser_chains.items():
+        cls._parsewiththirdpartapis = _make_smart_thirdparty(sname, ck_fn, emp_fn, mnames)
+
+
+_install_musicdl_accelerators()
+
 # 标签写入、同源刮削、AI 翻译、版本感知查重与歌单实时监控（与本文件同目录）
 import dedup  # noqa: E402
 import playlist  # noqa: E402
@@ -408,7 +628,7 @@ def save_credentials(obj, prevalidated_data=None):
     return data
 
 
-def _source_cfg(source, creds=None, work_dir=None, qq_official=False):
+def _source_cfg(source, creds=None, work_dir=None, qq_official=False, search_size=None):
     """构造单个来源的 init cfg：work_dir + 用户填写的凭证。
 
     qq_official=True 且该来源官方开关+Cookie 都具备时，客户端改用官方 Cookie：
@@ -421,6 +641,9 @@ def _source_cfg(source, creds=None, work_dir=None, qq_official=False):
     except OSError:
         pass
     cfg = {"work_dir": target_work}
+    if search_size is not None and int(search_size) > 0:
+        cfg["search_size_per_source"] = int(search_size)
+        cfg["search_size_per_page"] = int(search_size)
     ck = (creds.get("sources") or {}).get(source)
     if qq_official and official_active(source, creds):
         ck = (creds.get(OFFICIAL_SOURCES[source]) or {}).get("cookie")
@@ -701,15 +924,20 @@ def _flatten_output(save_path, task_root=None):
         src = os.path.abspath(save_path)
         src_dir = os.path.dirname(src)
         task_abs = os.path.abspath(task_root) if task_root else None
-        allowed = task_abs is None or (
-            (task_abs.startswith(root + os.sep) or task_abs.startswith(work_root + os.sep)) and
-            (src_dir == task_abs or src_dir.startswith(task_abs + os.sep))
+        root_nc = os.path.normcase(root)
+        work_nc = os.path.normcase(work_root)
+        src_dir_nc = os.path.normcase(src_dir)
+        task_nc = os.path.normcase(task_abs) if task_abs else None
+        allowed = task_nc is None or (
+            (task_nc.startswith(root_nc + os.sep) or task_nc.startswith(work_nc + os.sep)) and
+            (src_dir_nc == task_nc or src_dir_nc.startswith(task_nc + os.sep))
         )
-        if not allowed or src_dir == root or not os.path.isfile(src):
+        if not allowed or src_dir_nc == root_nc or not os.path.isfile(src):
             return save_path
         os.makedirs(root, exist_ok=True)
 
         new_main = save_path
+        src_nc = os.path.normcase(src)
         for name in sorted(os.listdir(src_dir)):
             cur = os.path.join(src_dir, name)
             if not os.path.isfile(cur):
@@ -731,13 +959,15 @@ def _flatten_output(save_path, task_root=None):
                     shutil.move(cur, dest)
                 except Exception:  # noqa: BLE001
                     continue
-            if os.path.abspath(cur) == src:
+            if os.path.normcase(os.path.abspath(cur)) == src_nc:
                 new_main = dest
 
         cur_dir = src_dir                                 # 逐级删空目录
-        work_root = os.path.abspath(WORK_DIR)
-        stop = task_abs or (work_root if src_dir.startswith(work_root + os.sep) else root)
-        while cur_dir != stop and (cur_dir.startswith(root + os.sep) or cur_dir.startswith(work_root + os.sep)):
+        stop_nc = task_nc or (work_nc if src_dir_nc.startswith(work_nc + os.sep) else root_nc)
+        while os.path.normcase(cur_dir) != stop_nc and (
+            os.path.normcase(cur_dir).startswith(root_nc + os.sep)
+            or os.path.normcase(cur_dir).startswith(work_nc + os.sep)
+        ):
             try:
                 os.rmdir(cur_dir)
             except OSError:
@@ -753,9 +983,10 @@ def _tidy_output(task_root=None):
     try:
         if task_root:
             root = os.path.abspath(task_root)
-            out_abs = os.path.abspath(OUTPUT_DIR) + os.sep
-            work_abs = os.path.abspath(WORK_DIR) + os.sep
-            if not (root.startswith(out_abs) or root.startswith(work_abs)) or not os.path.isdir(root):
+            root_nc = os.path.normcase(root)
+            out_nc = os.path.normcase(os.path.abspath(OUTPUT_DIR)) + os.sep
+            work_nc = os.path.normcase(os.path.abspath(WORK_DIR)) + os.sep
+            if not (root_nc.startswith(out_nc) or root_nc.startswith(work_nc)) or not os.path.isdir(root):
                 return
         else:
             root = os.path.abspath(OUTPUT_DIR)
@@ -1307,7 +1538,7 @@ def _cache_song(source, song):
     return rid
 
 
-def get_client(sources, work_dir=None, qq_official=None):
+def get_client(sources, work_dir=None, qq_official=None, search_size=None):
     """每次创建独立客户端。
 
     musicdl 的来源客户端会在请求时重建 session/audio_link_tester，且
@@ -1318,7 +1549,10 @@ def get_client(sources, work_dir=None, qq_official=None):
     creds = load_credentials()
     if qq_official is None:
         qq_official = True
-    cfg = {s: _source_cfg(s, creds, work_dir=work_dir, qq_official=qq_official) for s in sources}
+    cfg = {
+        s: _source_cfg(s, creds, work_dir=work_dir, qq_official=qq_official, search_size=search_size)
+        for s in sources
+    }
     # 不要往 requests_overrides 塞 timeout：musicdl 的来源解析器自己已经显式传
     # timeout=10 再展开 request_overrides，重复关键字会抛 TypeError 并被
     # suppress(Exception) 吞掉，导致所有候选解析失败只剩低码率链接。
@@ -1343,6 +1577,20 @@ def _search_source_with_fallback(client, source, keyword, work_dir=None):
 def _download_song(song, client=None, work_dir=None):
     """下载一首歌；官方解析失败时回退默认解析，返回 (下载结果, 实际客户端)。"""
     source = getattr(song, "source", "") or "QQMusicClient"
+    target_work = os.path.abspath(work_dir or WORK_DIR)
+    # 确保 SongInfo 的落盘临时目录绑定在目标 work_dir 下（直接按曲目 ID 解析出的对象默认 work_dir='./'）
+    try:
+        cur_wd = getattr(song, "work_dir", None)
+        if not cur_wd or cur_wd in ("./", ".", "") or (
+            work_dir and not os.path.normcase(os.path.abspath(cur_wd)).startswith(os.path.normcase(target_work) + os.sep)
+        ):
+            sub_wd = os.path.join(target_work, source)
+            os.makedirs(sub_wd, exist_ok=True)
+            song.work_dir = sub_wd
+            if hasattr(song, "_save_path"):
+                song._save_path = None
+    except Exception:  # noqa: BLE001
+        pass
     if client is None:
         client = get_client([source], work_dir=work_dir)
     official = official_active(source)
@@ -1432,10 +1680,14 @@ def _env_int(name, default, low, high):
     return max(low, min(high, value))
 
 
-PLAYLIST_SEARCH_WORKERS = _env_int("MUSICDL_PLAYLIST_SEARCH_WORKERS", 4, 1, 16)
+PLAYLIST_SEARCH_WORKERS = _env_int("MUSICDL_PLAYLIST_SEARCH_WORKERS", 2, 1, 16)
 PLAYLIST_DOWNLOAD_WORKERS = _env_int("MUSICDL_PLAYLIST_DOWNLOAD_WORKERS", 3, 1, 16)
 PLAYLIST_DOWNLOAD_QUEUE = _env_int("MUSICDL_PLAYLIST_DOWNLOAD_QUEUE", 6, 0, 64)
 PLAYLIST_DOWNLOAD_TIMEOUT = max(PLAYLIST_TRACK_TIMEOUT, 600.0)
+# 歌单单曲已命中有效候选后，最多再额外等待其他慢源尝试升级 FLAC 的宽限秒数
+PLAYLIST_UPGRADE_GRACE_SEC = 35.0
+PLAYLIST_FLAC_GRACE_SEC = 2.0
+
 
 def _playlist_sources_for(parsed_source, available):
     want = list(PLAYLIST_PREFERRED.get(parsed_source, [])) + list(PLAYLIST_FALLBACK)
@@ -1444,6 +1696,124 @@ def _playlist_sources_for(parsed_source, available):
         if s in available and s not in out:
             out.append(s)
     return out
+
+
+def _resolve_track_by_native_id(track, avail_srcs, task_dir=None, cancel_event=None):
+    """利用歌单已解析出的精确曲目 ID（QQ mid / 网易云 id / 酷狗 hash）直接单曲解析。
+
+    相比关键词搜索（每平台解析 5 条搜索结果 × 15~30 个接口），单曲精确 ID 解析只请求
+    目标这一首歌，耗时从百秒级降至 2~6 秒，且完全避免同名翻唱/Live 误匹配。
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    artists = track.get("artists") or []
+    raw_title = track.get("raw_title") or track.get("title") or ""
+    album = track.get("album") or ""
+    dur_s = int(float(track.get("duration_s") or 0))
+
+    target_src = None
+    search_result = None
+    if track.get("mid") and "QQMusicClient" in avail_srcs:
+        target_src = "QQMusicClient"
+        mid = str(track["mid"]).strip()
+        search_result = {
+            "mid": mid,
+            "songmid": mid,
+            "title": raw_title,
+            "songname": raw_title,
+            "singer": [{"name": a} for a in artists if a],
+            "album": {"title": album, "mid": str(track.get("albummid") or "")},
+            "albumname": album,
+            "albummid": str(track.get("albummid") or ""),
+            "interval": dur_s,
+        }
+    elif track.get("id") and "NeteaseMusicClient" in avail_srcs:
+        target_src = "NeteaseMusicClient"
+        sid = int(track["id"])
+        search_result = {
+            "id": sid,
+            "name": raw_title,
+            "ar": [{"name": a} for a in artists if a],
+            "al": {"name": album, "picUrl": str(track.get("cover_url") or "")},
+            "dt": dur_s * 1000,
+        }
+    elif track.get("hash") and "KugouMusicClient" in avail_srcs:
+        target_src = "KugouMusicClient"
+        fhash = str(track["hash"]).strip()
+        search_result = {
+            "hash": fhash,
+            "FileHash": fhash,
+            "songname": raw_title,
+            "SongName": raw_title,
+            "singername": ", ".join(a for a in artists if a),
+            "album_name": album,
+            "duration": dur_s,
+        }
+    if not target_src or not search_result:
+        return None
+
+    def _try_parse(use_official):
+        client = get_client([target_src], work_dir=task_dir, qq_official=use_official, search_size=1)
+        sc = (getattr(client, "music_clients", None) or {}).get(target_src)
+        if sc is None:
+            return None
+        song_flac = None
+        if hasattr(sc, "_parsewiththirdpartapis"):
+            try:
+                song_flac = sc._parsewiththirdpartapis(search_result=dict(search_result), request_overrides={})
+            except Exception:  # noqa: BLE001
+                song_flac = None
+        song_off = None
+        if hasattr(sc, "_parsewithofficialapiv1"):
+            try:
+                has_ck = bool(use_official and official_active(target_src))
+                song_off = sc._parsewithofficialapiv1(
+                    search_result=dict(search_result),
+                    song_info_flac=song_flac,
+                    lossless_quality_is_sufficient=not has_ck,
+                    request_overrides={},
+                )
+            except Exception:  # noqa: BLE001
+                song_off = None
+        picked = song_off if (song_off is not None and getattr(song_off, "with_valid_download_url", False)) else song_flac
+        if picked is not None and getattr(picked, "with_valid_download_url", False):
+            # 绑定独立任务目录，避免 SongInfo 默认 work_dir='./' 落到进程当前目录
+            sub_wd = os.path.join(os.path.abspath(task_dir or WORK_DIR), target_src)
+            os.makedirs(sub_wd, exist_ok=True)
+            picked.work_dir = sub_wd
+            if hasattr(picked, "_save_path"):
+                picked._save_path = None
+            # 确保元信息完整，便于后续 pick_best 与标签刮削
+            if not getattr(picked, "song_name", None) or getattr(picked, "song_name", "") == "NULL":
+                picked.song_name = raw_title
+            if (not getattr(picked, "singers", None) or getattr(picked, "singers", "") == "NULL") and artists:
+                picked.singers = ", ".join(a for a in artists if a)
+            if (not getattr(picked, "album", None) or getattr(picked, "album", "") == "NULL") and album:
+                picked.album = album
+            return picked
+        return None
+
+    try:
+        song = _try_parse(True)
+        if song is None and official_active(target_src):
+            song = _try_parse(False)
+        return song
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _song_to_candidate(song, query_source):
+    return {
+        "song": song,
+        "song_name": getattr(song, "song_name", ""),
+        "singers": getattr(song, "singers", ""),
+        "album": getattr(song, "album", ""),
+        "ext": getattr(song, "ext", ""),
+        "file_size": getattr(song, "file_size", ""),
+        "source": getattr(song, "source", "") or query_source,
+        "query_source": query_source,
+    }
+
 
 def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_event=None):
     avail = available_sources()
@@ -1457,96 +1827,169 @@ def _playlist_search_tracks(tracks, sources, emit=None, task_dir=None, cancel_ev
             continue
         candidates = []
         errors = []
-        keyword = " ".join([t.get("title") or "", (t.get("artists") or [""])[0] or ""]).strip()
-        pool = ThreadPoolExecutor(max_workers=max(1, len(srcs)))
-        def run_src(src):
-            try:
-                # 每个任务/来源独立客户端：musicdl 的 session 与搜索线程池不能共享实例
-                client = get_client([src], work_dir=task_dir)
-                last_err = None
-                for attempt in range(2):
-                    if cancel_event is not None and cancel_event.is_set():
-                        return src, [], "已取消"
-                    try:
-                        songs = _search_one_source(client, src, keyword) or []
-                    except Exception as exc:
-                        songs = []
-                        last_err = f"{src}: {type(exc).__name__}: {exc}"
-                    if songs:
-                        return src, songs, None
-                    if attempt < 1:
-                        if cancel_event is not None:
-                            if cancel_event.wait(1.0):
-                                return src, [], "已取消"
-                        else:
-                            time.sleep(1.0)
-                if official_active(src):
-                    try:
-                        client = get_client([src], work_dir=task_dir, qq_official=False)
-                        songs = _search_one_source(client, src, keyword) or []
-                        if songs:
-                            return src, songs, None
-                    except Exception as exc:
-                        last_err = last_err or f"{src}: {type(exc).__name__}: {exc}"
-                return src, [], last_err
-            except Exception as exc:
-                return src, [], f"{src}: {type(exc).__name__}: {exc}"
-        futs = {pool.submit(run_src, src): src for src in srcs}
-        remaining = set(futs)
-        now = time.monotonic()
-        deadlines = {f: now + _search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT) for f in futs}
+        track_start_mono = time.monotonic()
+        # 严格以内层 PLAYLIST_TRACK_TIMEOUT 为整首搜索硬上限（绝不放大到 300s，防止被外层调度先一步腰斩）
+        track_hard_deadline = track_start_mono + PLAYLIST_TRACK_TIMEOUT
 
-        def collect_source(f):
-            try:
-                src, songs, err = f.result()
-            except Exception as exc:
-                errors.append(f"{futs.get(f, '来源')}: {type(exc).__name__}: {exc}")
-                return
-            if err:
-                errors.append(err)
-            for song in songs or []:
-                if not getattr(song, 'with_valid_download_url', False):
-                    continue
-                candidates.append({
-                    "song": song,
-                    "song_name": getattr(song, "song_name", ""),
-                    "singers": getattr(song, "singers", ""),
-                    "album": getattr(song, "album", ""),
-                    "ext": getattr(song, "ext", ""),
-                    "file_size": getattr(song, "file_size", ""),
-                    "source": getattr(song, "source", ""),
-                    "query_source": src,
-                })
+        # 阶段 0：若歌单本身带有精确曲目 ID（mid / id / hash），先在对应源做单曲直解（通常 2~6 秒出 FLAC）
+        direct_pool = ThreadPoolExecutor(max_workers=1)
+        direct_source_done = None
+        try:
+            dfut = direct_pool.submit(_resolve_track_by_native_id, t, srcs, task_dir, cancel_event)
+            direct_wait = min(35.0, max(5.0, PLAYLIST_TRACK_TIMEOUT * 0.45))
+            done_d, _ = _futures_wait([dfut], timeout=direct_wait)
+            if dfut in done_d:
+                dsong = dfut.result()
+                if dsong is not None and getattr(dsong, "with_valid_download_url", False):
+                    direct_source_done = getattr(dsong, "source", "") or None
+                    cand = _song_to_candidate(dsong, direct_source_done or srcs[0])
+                    candidates.append(cand)
+                    if str(getattr(dsong, "ext", "") or "").lstrip(".").lower() == "flac":
+                        # 已拿到精确原曲的无损 FLAC，无需再跨平台海搜！
+                        out.append({"track": t, "chosen": cand, "candidates": [cand], "error": ""})
+                        continue
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            direct_pool.shutdown(wait=False, cancel_futures=True)
 
-        while remaining:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            now = time.monotonic()
-            for f in [f for f in remaining if deadlines[f] <= now]:
-                remaining.discard(f)
-                errors.append(f"{futs[f]}: 超时（{int(_search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT))} 秒）")
-                f.cancel()
-            if not remaining:
-                break
-            left = min(deadlines[f] for f in remaining) - now
-            done, _ = _futures_wait(list(remaining), timeout=min(0.2, max(0.0, left)),
-                                    return_when=FIRST_COMPLETED)
-            for f in done:
-                remaining.discard(f)
-                collect_source(f)
-        cancelled = cancel_event is not None and cancel_event.is_set()
-        for f in remaining:
-            if not cancelled:
-                errors.append(f"{futs[f]}: 超时（{int(_search_timeout_for(futs[f], PLAYLIST_TRACK_TIMEOUT))} 秒）")
-            f.cancel()
-        pool.shutdown(wait=False, cancel_futures=True)
-        if cancelled:
+        if cancel_event is not None and cancel_event.is_set():
             out.append({"track": t, "chosen": None, "candidates": [], "error": "已取消"})
             continue
+
+        # 阶段 1：跨平台关键词补搜（search_size=2 避免单曲解析 5×30 个接口引发限流与超时）
+        search_srcs = [s for s in srcs if s != direct_source_done] if candidates else list(srcs)
+        keyword = " ".join([t.get("title") or "", (t.get("artists") or [""])[0] or ""]).strip()
+        if search_srcs and keyword and time.monotonic() < track_hard_deadline:
+            pool = ThreadPoolExecutor(max_workers=max(1, len(search_srcs)))
+
+            def run_src(src):
+                t_src0 = time.monotonic()
+                try:
+                    client = get_client([src], work_dir=task_dir, search_size=2)
+                    last_err = None
+                    for attempt in range(2):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return src, [], "已取消"
+                        try:
+                            songs = _search_one_source(client, src, keyword) or []
+                        except Exception as exc:
+                            songs = []
+                            last_err = f"{src}: {type(exc).__name__}: {exc}"
+                        if songs:
+                            return src, songs, None
+                        # 仅当首次快速报错（<5 秒，如瞬时连接抖动）才重试一次；已耗时很久说明源站本身无资源或超时
+                        if attempt < 1 and (time.monotonic() - t_src0) < 5.0:
+                            if cancel_event is not None:
+                                if cancel_event.wait(0.8):
+                                    return src, [], "已取消"
+                            else:
+                                time.sleep(0.8)
+                        else:
+                            break
+                    if official_active(src):
+                        try:
+                            client = get_client([src], work_dir=task_dir, qq_official=False, search_size=2)
+                            songs = _search_one_source(client, src, keyword) or []
+                            if songs:
+                                return src, songs, None
+                        except Exception as exc:
+                            last_err = last_err or f"{src}: {type(exc).__name__}: {exc}"
+                    return src, [], last_err
+                except Exception as exc:
+                    return src, [], f"{src}: {type(exc).__name__}: {exc}"
+
+            futs = {pool.submit(run_src, src): src for src in search_srcs}
+            remaining = set(futs)
+            # 若阶段 0 已有可用有损保底候选，只给其他源有限升级窗口尝试拿 FLAC
+            effective_cap = (
+                min(track_hard_deadline, time.monotonic() + PLAYLIST_UPGRADE_GRACE_SEC)
+                if candidates else track_hard_deadline
+            )
+            deadlines = {f: effective_cap for f in futs}
+
+            def collect_source(f):
+                nonlocal effective_cap
+                try:
+                    src, songs, err = f.result()
+                except Exception as exc:
+                    errors.append(f"{futs.get(f, '来源')}: {type(exc).__name__}: {exc}")
+                    return
+                if err:
+                    errors.append(err)
+                added = False
+                for song in songs or []:
+                    if not getattr(song, "with_valid_download_url", False):
+                        continue
+                    candidates.append(_song_to_candidate(song, src))
+                    added = True
+                if added and remaining:
+                    best_now, _ = playlist.pick_best(candidates, t)
+                    if best_now:
+                        ext_now = str(best_now.get("ext") or "").lstrip(".").lower()
+                        grace = PLAYLIST_FLAC_GRACE_SEC if ext_now == "flac" else PLAYLIST_UPGRADE_GRACE_SEC
+                        new_cap = min(effective_cap, time.monotonic() + grace)
+                        if new_cap < effective_cap:
+                            effective_cap = new_cap
+                            for rf in remaining:
+                                deadlines[rf] = min(deadlines[rf], effective_cap)
+
+            try:
+                while remaining:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    now = time.monotonic()
+                    for f in [f for f in remaining if deadlines[f] <= now]:
+                        remaining.discard(f)
+                        if not candidates:
+                            errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
+                        f.cancel()
+                    if not remaining:
+                        break
+                    left = min(deadlines[f] for f in remaining) - now
+                    done, _ = _futures_wait(list(remaining), timeout=min(0.2, max(0.0, left)),
+                                            return_when=FIRST_COMPLETED)
+                    for f in done:
+                        remaining.discard(f)
+                        collect_source(f)
+                cancelled = cancel_event is not None and cancel_event.is_set()
+                for f in remaining:
+                    if not cancelled and not candidates:
+                        errors.append(f"{futs[f]}: 超时（{int(PLAYLIST_TRACK_TIMEOUT)} 秒）")
+                    f.cancel()
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        if cancel_event is not None and cancel_event.is_set():
+            out.append({"track": t, "chosen": None, "candidates": [], "error": "已取消"})
+            continue
+        best, ranked = playlist.pick_best(candidates, t)
+        # 兜底救援与无损升级：若默认三大源未命中，或仅拿到有损格式（如周杰伦曲目无 VIP Cookie 时仅出 MP3），
+        # 在剩余时限内自动尝试一次酷我音乐补救/升级 FLAC。
+        best_is_flac = bool(best and str(best.get("ext") or "").lstrip(".").lower() == "flac")
+        if not best_is_flac and keyword and "KuwoMusicClient" in avail and "KuwoMusicClient" not in srcs:
+            if (cancel_event is None or not cancel_event.is_set()) and time.monotonic() < track_hard_deadline - 3.0:
+                kw_pool = ThreadPoolExecutor(max_workers=1)
+                try:
+                    def _rescue_kuwo():
+                        kc = get_client(["KuwoMusicClient"], work_dir=task_dir, search_size=2)
+                        return _search_one_source(kc, "KuwoMusicClient", keyword) or []
+                    kfut = kw_pool.submit(_rescue_kuwo)
+                    kdone, _ = _futures_wait([kfut], timeout=max(3.0, min(30.0, track_hard_deadline - time.monotonic())))
+                    if kfut in kdone:
+                        for song in kfut.result() or []:
+                            if getattr(song, "with_valid_download_url", False):
+                                candidates.append(_song_to_candidate(song, "KuwoMusicClient"))
+                        if candidates:
+                            best, ranked = playlist.pick_best(candidates, t)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    kw_pool.shutdown(wait=False, cancel_futures=True)
+
         if not candidates:
             out.append({"track": t, "chosen": None, "candidates": [], "error": "；".join(errors) or "所有来源均未搜到可用资源"})
             continue
-        best, ranked = playlist.pick_best(candidates, t)
         if not best:
             out.append({"track": t, "chosen": None, "candidates": candidates[:8], "error": "有搜索结果，但没有命中目标歌曲"})
             continue
@@ -1580,6 +2023,7 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
     dir_lock = threading.Lock()
     connected = True
     t0 = time.time()
+    last_emit_at = [t0]
 
     def send(obj):
         """主线程唯一出口；写失败即视为客户端断开并停止后续发送。"""
@@ -1589,6 +2033,7 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
         if not emit(obj):
             connected = False
             return False
+        last_emit_at[0] = time.time()
         return True
     run_root = os.path.join(os.path.abspath(WORK_DIR), "playlist", uuid.uuid4().hex)
 
@@ -1811,6 +2256,11 @@ def _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
             expire_deadlines()
             if not connected:
                 break
+            # 定期发送轻量心跳，防止群晖反向代理 / Nginx 默认 60s proxy_read_timeout 掐断长流连接
+            if connected and (time.time() - last_emit_at[0]) >= 15.0:
+                send({"type": "ping", "ts": int(time.time())})
+                if not connected:
+                    break
             if not search_futs and not download_futs and not pending_download and not pending_search:
                 break
             if not active:
@@ -2773,11 +3223,11 @@ class Handler(BaseHTTPRequestHandler):
             return _playlist_download_one(info, progress=on_log, task_root=task_dir,
                                           cancel_event=cancel_event, stage_callback=on_stage)
 
-        # 单曲搜索内部到 PLAYLIST_TRACK_TIMEOUT 会带着部分候选返回，主调度多留 2 秒余量
+        # 单曲搜索内部严格在 PLAYLIST_TRACK_TIMEOUT 收尾并返回部分候选；外层守护多留 25 秒余量绝不抢跑腰斩
         _playlist_run_pipeline(tracks, sources, emit, search_fn, download_fn,
                                PLAYLIST_SEARCH_WORKERS, PLAYLIST_DOWNLOAD_WORKERS,
                                PLAYLIST_DOWNLOAD_QUEUE,
-                               search_timeout=PLAYLIST_TRACK_TIMEOUT + 2.0,
+                               search_timeout=PLAYLIST_TRACK_TIMEOUT + 25.0,
                                download_timeout=PLAYLIST_DOWNLOAD_TIMEOUT)
 
     def _download(self, body):
@@ -2992,7 +3442,7 @@ def _monitor_download_track(track, sources, upgrade_quality=False):
         return {"status": "fail", "detail": "曲目名为空"}
 
     dl_valid = [s for s in valid if s not in EXTRA_SOURCES]
-    client = get_client(dl_valid) if dl_valid else None
+    client = get_client(dl_valid, search_size=2) if dl_valid else None
 
     def run_one(src):
         try:
@@ -3000,7 +3450,7 @@ def _monitor_download_track(track, sources, upgrade_quality=False):
                 return SOULSEEK.search(kw) or []
             res = _search_one_source(client, src, kw) or []
             if not res and official_active(src):
-                fb = get_client([src], qq_official=False)
+                fb = get_client([src], qq_official=False, search_size=2)
                 res = _search_one_source(fb, src, kw) or []
             return res
         except Exception:  # noqa: BLE001
