@@ -563,21 +563,70 @@
   bindClearInvalidOnInput(quarkCookie, quarkHint);
 
   const COOKIE_KEY_RE = /^[A-Za-z0-9_.\-@!$%&'*+^`|~]+$/;
+  function extractKugouFieldsClient(pairs) {
+    const merged = {};
+    for (const [k, v] of Object.entries(pairs || {})) {
+      merged[k] = v;
+      merged[k.toLowerCase()] = v;
+    }
+    const rawKg = pairs?.KuGoo || pairs?.kugoo || pairs?.KUGOO || '';
+    if (rawKg) {
+      let unq = rawKg;
+      if (unq.includes('%')) {
+        try { unq = decodeURIComponent(unq); } catch {}
+      }
+      for (const seg of unq.split('&')) {
+        const eq = seg.indexOf('=');
+        if (eq <= 0) continue;
+        const sk = seg.slice(0, eq).trim();
+        const sv = seg.slice(eq + 1).trim();
+        if (sk && sv) {
+          if (!merged[sk]) merged[sk] = sv;
+          if (!merged[sk.toLowerCase()]) merged[sk.toLowerCase()] = sv;
+        }
+      }
+    }
+    const token = String(merged.token || merged.t || merged.access_token || merged.kg_token || '').trim();
+    const rawUid = String(merged.userid || merged.KugooID || merged.kugooid || merged.kugou_id || merged.uid || '').trim();
+    let uid = rawUid.replace(/\D/g, '');
+    if (uid === '0') uid = '';
+    return { token, userid: uid };
+  }
+
   function parseCookiePairsClient(raw, label) {
     let s = String(raw || '').trim();
-    if (/^cookie\s*:/i.test(s)) s = s.replace(/^cookie\s*:\s*/i, '').trim();
     if (!s) return { ok: false, error: `${label} 不能为空` };
-    if (/^https?:\/\//i.test(s)) return { ok: false, error: `${label} 格式错误：不能填写网址` };
-    if (/[\r\n]/.test(s)) return { ok: false, error: `${label} 格式错误：请只粘贴单行 Cookie，不要包含多行请求头` };
-    if (s.startsWith('{') && s.endsWith('}')) {
+    if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'")) {
+      s = s.slice(1, -1).trim();
+    }
+    if (/^https?:\/\//i.test(s)) {
+      if (!s.includes('?')) return { ok: false, error: `${label} 格式错误：不能填写网址` };
+      const qs = s.split('?')[1].split('#')[0];
+      if (!/(?:^|&)(?:token|userid|KugooID|MUSIC_U|qm_keyst|qqmusic_key)=[^&]+/i.test(qs)) {
+        return { ok: false, error: `${label} 格式错误：不能填写网址` };
+      }
+      s = qs;
+    }
+    if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
       try {
         const obj = JSON.parse(s);
-        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { ok: false, error: `${label} JSON 必须是键值对象` };
         const pairs = {};
-        for (const [k, v] of Object.entries(obj)) {
-          const ks = String(k || '').trim();
-          if (!ks || !COOKIE_KEY_RE.test(ks)) return { ok: false, error: `${label} 含非法字段名「${ks.slice(0, 20)}」` };
-          pairs[ks] = v == null ? '' : String(v).trim();
+        if (Array.isArray(obj)) {
+          for (const item of obj) {
+            if (!item || typeof item !== 'object') continue;
+            const ks = String(item.name || item.key || '').trim();
+            const vs = item.value == null ? '' : String(item.value).trim();
+            if (ks && COOKIE_KEY_RE.test(ks)) pairs[ks] = vs;
+          }
+          if (!Object.keys(pairs).length) return { ok: false, error: `${label} JSON 数组中未识别到有效 Cookie 条目` };
+        } else if (obj && typeof obj === 'object') {
+          for (const [k, v] of Object.entries(obj)) {
+            const ks = String(k || '').trim();
+            if (!ks || !COOKIE_KEY_RE.test(ks)) return { ok: false, error: `${label} 含非法字段名「${ks.slice(0, 20)}」` };
+            pairs[ks] = v == null ? '' : String(v).trim();
+          }
+        } else {
+          return { ok: false, error: `${label} JSON 格式不正确` };
         }
         if (!Object.values(pairs).some(Boolean)) return { ok: false, error: `${label} 字段值均为空` };
         return { ok: true, pairs };
@@ -585,7 +634,54 @@
         return { ok: false, error: `${label} JSON 解析失败` };
       }
     }
+    if (/[\r\n]/.test(s)) {
+      const lines = s.split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
+      let hdr = null;
+      for (const ln of lines) {
+        const m = ln.match(/^(?:-H\s+['"]?)?cookie\s*:\s*(.+?)(?:['"]?\s*\\?)?$/i);
+        if (m) { hdr = m[1].trim().replace(/^['"]|['"]$/g, ''); break; }
+        const mb = ln.match(/(?:^|\s)(?:-b|--cookie)\s+['"]([^'"]+)['"]/);
+        if (mb) { hdr = mb[1].trim(); break; }
+      }
+      if (hdr) {
+        s = hdr;
+      } else {
+        const tsv = {};
+        for (const ln of lines) {
+          if (!ln.includes('\t')) continue;
+          const cols = ln.split('\t');
+          const k = (cols[0] || '').trim();
+          const v = (cols[1] || '').trim();
+          if ((k.toLowerCase() === 'name' || k === '名称') && (v.toLowerCase() === 'value' || v === '值')) continue;
+          if (k && COOKIE_KEY_RE.test(k)) tsv[k] = v;
+        }
+        if (Object.values(tsv).some(Boolean)) return { ok: true, pairs: tsv };
+        return { ok: false, error: `${label} 格式错误：请粘贴单行 Cookie、DevTools Cookies 表格或含 Cookie: 的请求头` };
+      }
+    }
+    if (/^cookie\s*:/i.test(s)) s = s.replace(/^cookie\s*:\s*/i, '').trim();
+    if (!s) return { ok: false, error: `${label} 不能为空` };
+    if (s.includes('\t')) {
+      const cols = s.split('\t');
+      const k0 = (cols[0] || '').trim();
+      const v0 = (cols[1] || '').trim();
+      if (k0 && v0 && COOKIE_KEY_RE.test(k0)) return { ok: true, pairs: { [k0]: v0 } };
+    }
+    if (!s.includes('=') && /%3d/i.test(s)) {
+      try { const u = decodeURIComponent(s); if (u.includes('=')) s = u; } catch {}
+    }
     if (!s.includes('=')) return { ok: false, error: `${label} 格式错误：缺少 key=value 键值对` };
+    if (!s.includes(';') && s.includes('&') && !/^KuGoo\s*=/i.test(s)) {
+      const parts = s.split('&').map((p) => p.trim()).filter(Boolean);
+      if (parts.length >= 2 && parts.every((p) => p.includes('=') && COOKIE_KEY_RE.test(p.slice(0, p.indexOf('=')).trim()))) {
+        const pairs = {};
+        for (const p of parts) {
+          const eq = p.indexOf('=');
+          pairs[p.slice(0, eq).trim()] = p.slice(eq + 1).trim();
+        }
+        if (Object.values(pairs).some(Boolean)) return { ok: true, pairs };
+      }
+    }
     const pairs = {};
     for (const part of s.split(';')) {
       const seg = part.trim();
@@ -768,8 +864,16 @@
       } else if (key === 'netease_official') {
         if ((p.MUSIC_U || '').length < 16) fieldErrors[key] = '网易云音乐 Cookie 缺少登录字段 MUSIC_U';
       } else if (key === 'kugou_official') {
-        const hasUid = Boolean(((p.userid || p.KugooID || '')).replace(/\D/g, ''));
-        if ((p.token || '').length < 10 || !hasUid) fieldErrors[key] = '酷狗音乐 Cookie 缺少登录字段 token 与 userid/KugooID';
+        const kg = extractKugouFieldsClient(p);
+        if (kg.token.length < 8 || !kg.userid) {
+          if (kg.userid && kg.token.length < 8) {
+            fieldErrors[key] = '已识别到酷狗账号 ID，但缺少登录令牌 t / token（请重新登录 kugou.com 后复制）';
+          } else if (p.kg_mid || p.kg_dfid || p.kg_dfid_collect) {
+            fieldErrors[key] = '该 Cookie 仅含设备追踪字段（kg_mid/kg_dfid），不含登录态（KuGoo / t / token / userid）';
+          } else {
+            fieldErrors[key] = '酷狗音乐 Cookie 缺少登录态（需含网页版 KuGoo=... 或 token/t 与 userid/KugooID）';
+          }
+        }
       }
     };
 

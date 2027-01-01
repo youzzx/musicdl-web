@@ -429,40 +429,199 @@ def _normalize_qq_cookie(raw_cookie):
     return (ck.rstrip("; ") + "; " + "; ".join(extras)) if extras else ck
 
 
+def _extract_kugou_fields(pairs):
+    """从原始酷狗网页版 Cookie（含嵌套 KuGoo=KugooID=...&t=...、kg_dfid、kg_mid 等）提取标准字段。"""
+    merged = {}
+    for k, v in (pairs or {}).items():
+        merged[k] = v
+        merged[k.lower()] = v
+    # 解包酷狗网页版复合 Cookie：KuGoo=KugooID=123456&KugooPwd=...&t=xxxx（可能经过 URL 编码）
+    raw_kg = pairs.get("KuGoo") or pairs.get("kugoo") or pairs.get("KUGOO") or ""
+    if raw_kg:
+        from urllib.parse import unquote as _unquote
+        unq = _unquote(raw_kg) if ("%" in raw_kg) else raw_kg
+        for seg in unq.split("&"):
+            if "=" not in seg:
+                continue
+            sk, sv = seg.split("=", 1)
+            sk, sv = sk.strip(), sv.strip()
+            if sk and sv:
+                merged.setdefault(sk, sv)
+                merged.setdefault(sk.lower(), sv)
+    token = (
+        merged.get("token")
+        or merged.get("t")
+        or merged.get("access_token")
+        or merged.get("kg_token")
+        or ""
+    ).strip()
+    raw_uid = (
+        merged.get("userid")
+        or merged.get("KugooID")
+        or merged.get("kugooid")
+        or merged.get("kugou_id")
+        or merged.get("uid")
+        or ""
+    ).strip()
+    uid_digits = re.sub(r"\D", "", raw_uid)
+    if uid_digits == "0":
+        uid_digits = ""
+    dfid = (merged.get("dfid") or merged.get("kg_dfid") or "").strip()
+    mid = (merged.get("KUGOU_API_MID") or merged.get("kugou_api_mid") or merged.get("kg_mid") or merged.get("mid") or "").strip()
+    return {"token": token, "userid": uid_digits, "dfid": dfid, "mid": mid}
+
+
+def _normalize_kugou_cookie(raw_cookie):
+    """兼容酷狗网页版原始 Cookie：自动拆解 KuGoo=KugooID=...&t=... 并补齐 token/userid/dfid/KUGOU_API_MID。"""
+    ck = str(raw_cookie or "").strip()
+    if not ck:
+        return ck
+    pairs = {}
+    for seg in ck.split(";"):
+        if "=" not in seg:
+            continue
+        k, v = seg.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k:
+            pairs[k] = v
+    info = _extract_kugou_fields(pairs)
+    extras = []
+    if info["token"] and not pairs.get("token"):
+        extras.append(f"token={info['token']}")
+    if info["userid"] and not re.sub(r"\D", "", pairs.get("userid", "")):
+        extras.append(f"userid={info['userid']}")
+    if info["dfid"] and not pairs.get("dfid"):
+        extras.append(f"dfid={info['dfid']}")
+    if info["mid"] and not pairs.get("KUGOU_API_MID"):
+        extras.append(f"KUGOU_API_MID={info['mid']}")
+    return (ck.rstrip("; ") + "; " + "; ".join(extras)) if extras else ck
+
+
 def _parse_and_clean_cookie(raw_value, label="Cookie"):
-    """校验并清洗 Cookie（或 JSON 会话字典），返回 (规范化字符串, 键值 dict)。不合法抛 ValueError。"""
+    """校验并自动识别清洗原始浏览器 Cookie（单行 Cookie、Cookie-Editor JSON 数组/对象、
+    DevTools Cookies 表格、多行请求头中的 Cookie 行、以及 & 连接的查询参数）。不合法抛 ValueError。
+    """
     s = str(raw_value or "").strip()
-    if re.match(r"^cookie\s*:\s*", s, re.IGNORECASE):
-        s = re.sub(r"^cookie\s*:\s*", "", s, count=1, flags=re.IGNORECASE).strip()
     if not s:
         raise ValueError(f"{label} 不能为空")
-    if re.match(r"^https?://", s, re.IGNORECASE):
-        raise ValueError(f"{label} 格式不正确：不能填写网址，请粘贴 Cookie 键值对")
-    if "\n" in s or "\r" in s:
-        raise ValueError(f"{label} 格式不正确：请只粘贴单行 Cookie，不要包含多行请求头")
 
-    # 支持 JSON 对象格式（如 TIDAL 会话 JSON），统一转成 k=v; ... 供 musicdl 解析
-    if s.startswith("{") and s.endswith("}"):
+    # 1) 剥离外层成对引号（部分工具复制会带引号）
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+
+    # 2) 拦截纯网址（不包含有效认证查询参数的 URL）
+    if re.match(r"^https?://", s, re.IGNORECASE):
+        if "?" not in s:
+            raise ValueError(f"{label} 格式不正确：不能填写网址，请粘贴 Cookie 键值对")
+        qs_part = s.split("?", 1)[1].split("#", 1)[0]
+        if not any(re.search(rf"(?:^|&){k}=[^&]+", qs_part, re.IGNORECASE)
+                   for k in ("token", "userid", "KugooID", "MUSIC_U", "qm_keyst", "qqmusic_key")):
+            raise ValueError(f"{label} 格式不正确：不能填写网址，请粘贴 Cookie 键值对")
+        s = qs_part
+
+    # 3) 支持 JSON（对象 dict 或 Cookie-Editor 导出的 [{name, value}, ...] 数组）
+    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
         try:
             obj = json.loads(s)
         except Exception as exc:
             raise ValueError(f"{label} JSON 解析失败：{exc}") from exc
-        if not isinstance(obj, dict) or not obj:
-            raise ValueError(f"{label} JSON 必须是非空键值对象")
         pairs = {}
-        for k, v in obj.items():
-            ks = str(k or "").strip()
-            vs = "" if v is None else str(v).strip()
-            if not ks or not _COOKIE_NAME_RE.match(ks):
-                raise ValueError(f"{label} 包含非法字段名「{ks[:24]}」")
-            pairs[ks] = vs
+        if isinstance(obj, dict):
+            if not obj:
+                raise ValueError(f"{label} JSON 必须是非空键值对象")
+            for k, v in obj.items():
+                ks = str(k or "").strip()
+                vs = "" if v is None else str(v).strip()
+                if not ks or not _COOKIE_NAME_RE.match(ks):
+                    raise ValueError(f"{label} 包含非法字段名「{ks[:24]}」")
+                pairs[ks] = vs
+        elif isinstance(obj, list):
+            for item in obj:
+                if not isinstance(item, dict):
+                    continue
+                ks = str(item.get("name") or item.get("key") or "").strip()
+                vs = "" if item.get("value") is None else str(item.get("value")).strip()
+                if ks and _COOKIE_NAME_RE.match(ks):
+                    pairs[ks] = vs
+            if not pairs:
+                raise ValueError(f"{label} JSON 数组中未识别到有效的 name/value Cookie 条目")
+        else:
+            raise ValueError(f"{label} JSON 格式不正确")
         if not any(bool(v) for v in pairs.values()):
             raise ValueError(f"{label} 字段值均为空")
         cleaned = "; ".join(f"{k}={v}" for k, v in pairs.items())
         return cleaned, pairs
 
+    # 4) 多行内容自动识别：
+    #    (a) 浏览器 DevTools -> Application -> Cookies 表格复制（Tab 分隔：name\tvalue\tdomain...）
+    #    (b) 多行请求头中的 Cookie: ... 行（或 curl -H 'cookie: ...'）
+    if "\n" in s or "\r" in s:
+        lines = [ln.strip() for ln in re.split(r"[\r\n]+", s) if ln.strip()]
+        # 4a) 优先检查请求头里是否有显式 Cookie: 行或 curl -b/--cookie 参数
+        cookie_hdr = None
+        for ln in lines:
+            m_hdr = re.match(r"^(?:-H\s+['\"]?)?cookie\s*:\s*(.+?)(?:['\"]?\s*\\?)?$", ln, re.IGNORECASE)
+            if m_hdr:
+                cookie_hdr = m_hdr.group(1).strip().strip("'\"")
+                break
+            m_cb = re.search(r"(?:^|\s)(?:-b|--cookie)\s+['\"]([^'\"]+)['\"]", ln)
+            if m_cb:
+                cookie_hdr = m_cb.group(1).strip()
+                break
+        if cookie_hdr:
+            s = cookie_hdr
+        else:
+            # 4b) 尝试按 DevTools Cookies 表格（Tab 分隔）解析
+            tsv_pairs = {}
+            for ln in lines:
+                if "\t" not in ln:
+                    continue
+                cols = ln.split("\t")
+                k = cols[0].strip()
+                v = cols[1].strip() if len(cols) >= 2 else ""
+                if k.lower() in ("name", "名称") and v.lower() in ("value", "值"):
+                    continue
+                if k and _COOKIE_NAME_RE.match(k):
+                    tsv_pairs[k] = v
+            if tsv_pairs and any(bool(v) for v in tsv_pairs.values()):
+                cleaned = "; ".join(f"{k}={v}" for k, v in tsv_pairs.items())
+                return cleaned, tsv_pairs
+            raise ValueError(f"{label} 格式不正确：请粘贴单行 Cookie、DevTools Cookies 表格或含 Cookie: 的请求头")
+
+    # 5) 剥离单行 Cookie: 前缀（含 curl -b / -H 'cookie: ...'）
+    if re.match(r"^cookie\s*:\s*", s, re.IGNORECASE):
+        s = re.sub(r"^cookie\s*:\s*", "", s, count=1, flags=re.IGNORECASE).strip()
+    if not s:
+        raise ValueError(f"{label} 不能为空")
+
+    # 6) 单行 Tab 分隔（在 DevTools Application -> Cookies 只复制了一行，例如 KuGoo\tKugooID=...）
+    if "\t" in s:
+        cols = s.split("\t")
+        k0 = cols[0].strip()
+        v0 = cols[1].strip() if len(cols) >= 2 else ""
+        if k0 and v0 and _COOKIE_NAME_RE.match(k0):
+            return f"{k0}={v0}", {k0: v0}
+
+    if "=" not in s and "%3d" in s.lower():
+        from urllib.parse import unquote as _unquote
+        unq = _unquote(s)
+        if "=" in unq:
+            s = unq
+
     if "=" not in s:
         raise ValueError(f"{label} 格式不正确：缺少 key=value 键值对")
+
+    # 7) 兼容纯 & 连接的查询参数串（如从酷狗 gateway 请求复制的 token=xxx&userid=yyy&dfid=zzz）
+    if ";" not in s and "&" in s and not re.match(r"^KuGoo\s*=", s, re.IGNORECASE):
+        cand_parts = [p.strip() for p in s.split("&") if p.strip()]
+        if len(cand_parts) >= 2 and all("=" in p and _COOKIE_NAME_RE.match(p.split("=", 1)[0].strip()) for p in cand_parts):
+            pairs = {}
+            for p in cand_parts:
+                k, v = p.split("=", 1)
+                pairs[k.strip()] = v.strip()
+            if any(bool(v) for v in pairs.values()):
+                cleaned = "; ".join(f"{k}={v}" for k, v in pairs.items())
+                return cleaned, pairs
 
     pairs = {}
     for seg in s.split(";"):
@@ -553,19 +712,30 @@ def validate_and_build_credentials(obj):
 
     data = {"quark": quark_val, "sources": sources}
 
+    def _check_kugou(p):
+        info = _extract_kugou_fields(p)
+        return len(info["token"]) >= 8 and bool(info["userid"])
+
+    def _kugou_missing_hint(p):
+        info = _extract_kugou_fields(p)
+        if info["userid"] and len(info["token"]) < 8:
+            return "已识别到酷狗账号 ID，但缺少登录令牌 t / token（请重新登录 kugou.com 或从含 KuGoo / gateway.kugou.com 的请求复制）"
+        if info["token"] and not info["userid"]:
+            return "已识别到令牌，但缺少酷狗账号 userid / KugooID"
+        if any(k in p for k in ("kg_mid", "kg_dfid", "kg_dfid_collect")):
+            return "该 Cookie 仅含设备追踪字段（kg_mid/kg_dfid），不含登录态（KuGoo / t / token / userid）；请确认已登录并复制包含 KuGoo 字段的整段 Cookie"
+        return "需包含登录态（网页版 KuGoo=... 或 token/t 与 userid/KugooID）"
+
     official_rules = {
         "qq_official": ("QQ 音乐", lambda p: (
             any(re.sub(r"\D", "", p.get(k, "")).isdigit() and len(re.sub(r"\D", "", p.get(k, ""))) >= 5
                 for k in ("musicid", "uin", "p_uin", "wxuin", "str_musicid"))
             and any(len(p.get(k, "")) >= 8
                     for k in ("qm_keyst", "qqmusic_key", "musickey", "psrf_qqaccess_token", "wxrefresh_token"))
-        ), "需包含登录账号 uin/musicid 与密钥 qm_keyst/qqmusic_key"),
+        ), lambda _p: "需包含登录账号 uin/musicid 与密钥 qm_keyst/qqmusic_key"),
         "netease_official": ("网易云音乐", lambda p: len(p.get("MUSIC_U", "")) >= 16,
-                             "缺少登录字段 MUSIC_U（请确认已登录网页版）"),
-        "kugou_official": ("酷狗音乐", lambda p: (
-            len(p.get("token", "")) >= 10
-            and bool(re.sub(r"\D", "", p.get("userid") or p.get("KugooID") or ""))
-        ), "需包含登录字段 token 与 userid/KugooID"),
+                             lambda _p: "缺少登录字段 MUSIC_U（请确认已登录网页版）"),
+        "kugou_official": ("酷狗音乐", _check_kugou, _kugou_missing_hint),
     }
 
     for key in OFFICIAL_SOURCES.values():
@@ -574,15 +744,20 @@ def validate_and_build_credentials(obj):
         enabled = bool(inc["enabled"]) if "enabled" in inc else bool(prev.get("enabled"))
         typed_ck = str(inc.get("cookie") or "").strip() if "cookie" in inc else ""
         eff_ck = typed_ck if typed_ck else str(prev.get("cookie") or "").strip()
-        label, checker, hint_msg = official_rules[key]
+        label, checker, hint_fn = official_rules[key]
 
         if typed_ck:
             try:
                 cleaned_ck, pairs = _parse_and_clean_cookie(typed_ck, label=f"{label} Cookie")
                 if not checker(pairs):
-                    field_errors[key] = f"{label} Cookie 未正确配置：{hint_msg}"
+                    field_errors[key] = f"{label} Cookie 未正确配置：{hint_fn(pairs)}"
                 else:
-                    eff_ck = _normalize_qq_cookie(cleaned_ck) if key == "qq_official" else cleaned_ck
+                    if key == "qq_official":
+                        eff_ck = _normalize_qq_cookie(cleaned_ck)
+                    elif key == "kugou_official":
+                        eff_ck = _normalize_kugou_cookie(cleaned_ck)
+                    else:
+                        eff_ck = cleaned_ck
             except ValueError as exc:
                 field_errors[key] = str(exc)
         elif enabled:
@@ -592,7 +767,7 @@ def validate_and_build_credentials(obj):
                 try:
                     _, pairs = _parse_and_clean_cookie(eff_ck, label=f"{label} Cookie")
                     if not checker(pairs):
-                        field_errors[key] = f"已保存的 {label} Cookie 不完整：{hint_msg}"
+                        field_errors[key] = f"已保存的 {label} Cookie 不完整：{hint_fn(pairs)}"
                 except ValueError as exc:
                     field_errors[key] = str(exc)
 
@@ -650,6 +825,8 @@ def _source_cfg(source, creds=None, work_dir=None, qq_official=False, search_siz
     if ck:
         if source == "QQMusicClient":
             ck = _normalize_qq_cookie(ck)
+        elif source == "KugouMusicClient":
+            ck = _normalize_kugou_cookie(ck)
         cfg["default_search_cookies"] = ck
         cfg["default_download_cookies"] = ck
         cfg["default_parse_cookies"] = ck

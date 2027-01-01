@@ -545,5 +545,66 @@ class QqOfficialTests(unittest.TestCase):
         self.assertEqual(get_client.call_args.kwargs.get("qq_official"), False)
 
 
+class RawCookieRecognitionTests(unittest.TestCase):
+    def _validate(self, payload):
+        with mock.patch.object(server, "load_credentials", return_value={"quark": "", "sources": {}, **server._official_blank()}):
+            return server.validate_and_build_credentials(payload)
+
+    def test_kugou_nested_raw_web_cookie(self):
+        raw = "kg_mid=mid998877; kg_dfid=dfid112233; KuGoo=KugooID=123456789&KugooPwd=pwdhash&RegState=1&t=abcdef1234567890abcdef"
+        data, errs = self._validate({"kugou_official": {"enabled": True, "cookie": raw}})
+        self.assertEqual(errs, {})
+        ck = data["kugou_official"]["cookie"]
+        self.assertIn("token=abcdef1234567890abcdef", ck)
+        self.assertIn("userid=123456789", ck)
+        self.assertIn("dfid=dfid112233", ck)
+        self.assertIn("KUGOU_API_MID=mid998877", ck)
+
+    def test_kugou_urlencoded_and_standalone_value(self):
+        raw1 = "KuGoo=KugooID%3D987654321%26t%3Dfedcba0987654321"
+        data1, errs1 = self._validate({"kugou_official": {"enabled": True, "cookie": raw1}})
+        self.assertEqual(errs1, {})
+        self.assertIn("token=fedcba0987654321", data1["kugou_official"]["cookie"])
+        self.assertIn("userid=987654321", data1["kugou_official"]["cookie"])
+
+        raw2 = "KugooID%3D555666777%26t%3D1122334455667788"
+        data2, errs2 = self._validate({"kugou_official": {"enabled": True, "cookie": raw2}})
+        self.assertEqual(errs2, {})
+        self.assertIn("userid=555666777", data2["kugou_official"]["cookie"])
+        self.assertIn("token=1122334455667788", data2["kugou_official"]["cookie"])
+
+    def test_kugou_devtools_tsv_json_array_curl_and_gateway_url(self):
+        tsv = "Name\tValue\tDomain\nKuGoo\tKugooID=111222333&t=tokentokentoken123\t.kugou.com\nkg_dfid\tdfid999\t.kugou.com"
+        d_tsv, e_tsv = self._validate({"kugou_official": {"enabled": True, "cookie": tsv}})
+        self.assertEqual(e_tsv, {})
+        self.assertIn("userid=111222333", d_tsv["kugou_official"]["cookie"])
+        self.assertIn("dfid=dfid999", d_tsv["kugou_official"]["cookie"])
+
+        json_arr = '[{"name":"KuGoo","value":"KugooID=222333444&t=jsontoken12345678"},{"name":"kg_mid","value":"mid555"}]'
+        d_arr, e_arr = self._validate({"kugou_official": {"enabled": True, "cookie": json_arr}})
+        self.assertEqual(e_arr, {})
+        self.assertIn("token=jsontoken12345678", d_arr["kugou_official"]["cookie"])
+        self.assertIn("KUGOU_API_MID=mid555", d_arr["kugou_official"]["cookie"])
+
+        curl_txt = "curl 'https://www.kugou.com/' \\\n  -H 'user-agent: Mozilla/5.0' \\\n  -b 'kg_dfid=d1; KuGoo=KugooID=333444555&t=curltoken12345678'"
+        d_curl, e_curl = self._validate({"kugou_official": {"enabled": True, "cookie": curl_txt}})
+        self.assertEqual(e_curl, {})
+        self.assertIn("token=curltoken12345678", d_curl["kugou_official"]["cookie"])
+
+        gw_url = "https://gateway.kugou.com/v5/url?token=gwtoken1234567890&userid=444555666&dfid=gwdfid"
+        d_gw, e_gw = self._validate({"kugou_official": {"enabled": True, "cookie": gw_url}})
+        self.assertEqual(e_gw, {})
+        self.assertIn("token=gwtoken1234567890", d_gw["kugou_official"]["cookie"])
+        self.assertIn("userid=444555666", d_gw["kugou_official"]["cookie"])
+
+    def test_kugou_visitor_only_and_bare_url_still_rejected(self):
+        _, e_vis = self._validate({"kugou_official": {"enabled": True, "cookie": "kg_mid=abc123; kg_dfid=def456"}})
+        self.assertIn("kugou_official", e_vis)
+        self.assertIn("设备追踪字段", e_vis["kugou_official"])
+
+        _, e_url = self._validate({"kugou_official": {"enabled": True, "cookie": "https://www.kugou.com/"}})
+        self.assertIn("kugou_official", e_url)
+
+
 if __name__ == "__main__":
     unittest.main()
